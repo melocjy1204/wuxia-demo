@@ -611,3 +611,68 @@ input[type="text"] {
 .si-rules { font-size: 11px; color: var(--muted); }
 .si-lock { font-size: 12px; color: #fde68a; }
 .pl-svg.tile { position: absolute; top: 0; }
+
+/* ================= v0.4 实时战斗 ================= */
+.rt-top { height: 50px; flex: 0 0 50px; display: flex; align-items: center; gap: 16px; padding: 0 18px; background: linear-gradient(180deg, rgba(10,8,7,.97), rgba(20,17,14,.9)); border-bottom: 1px solid #3a3029; z-index: 6; }
+.rt-top .sp-track { flex: 1; }
+.rt-fill { width: 100%; transform-origin: 0 50%; transform: scaleX(0); }
+.rt-top .sp-hero { transition: none; }
+.rt-gold { font-size: 14px; color: #fde68a; min-width: 70px; font-variant-numeric: tabular-nums; }
+.rt-area { overflow: hidden; }
+.rt-shake { position: absolute; inset: 0; will-change: transform; }
+.rt-shake .dg-layer { will-change: transform; }
+.rt-canvas { position: absolute; left: 0; top: 0; pointer-events: none; }
+.rt-combo { position: absolute; right: 36px; top: 64px; z-index: 6; text-align: right; pointer-events: none; transition: opacity .25s; font-family: var(--brush); }
+.rt-combo .rc-num { font-size: 64px; font-weight: 900; color: #fde68a; text-shadow: 3px 3px 0 #7f1d1d, 0 0 18px rgba(251,191,36,.5); display: inline-block; }
+.rt-combo .rc-label { font-size: 22px; color: #fca5a5; margin-left: 6px; letter-spacing: 4px; }
+.rt-combo .rc-bar { height: 4px; width: 150px; margin-left: auto; background: rgba(255,255,255,.12); border-radius: 2px; overflow: hidden; }
+.rt-combo .rc-bar > div { height: 100%; background: #fbbf24; transform-origin: 0 50%; }
+.rt-combo.bump .rc-num { animation: comboBump .18s ease-out; }
+@keyframes comboBump { from { transform: scale(1.35); } to { transform: scale(1); } }
+.rt-boss { position: absolute; left: 50%; top: 14px; width: 560px; margin-left: -280px; z-index: 6; transition: opacity .3s; pointer-events: none; }
+.rt-boss .bar.boss-hp { height: 20px; }
+.rt-boss .bar-fill { transition: width .12s linear; background: linear-gradient(90deg, #7f1d1d, #ef4444); }
+.stage-banner.phase.quick { animation: bannerLife .95s ease-in-out both; top: 120px; height: 120px; }
+.stage-banner.phase.quick .banner-text { font-size: 60px; }
+.rt-defeat { position: absolute; inset: 0; z-index: 10; background: rgba(0,0,0,.55); display: flex; flex-direction: column; align-items: center; justify-content: flex-end; padding-bottom: 90px; }
+.rt-bottom { gap: 8px; }
+.rt-bottom .routine-bar { gap: 5px; }
+.rt-bottom .routine-slot { padding: 6px 6px 5px; transition: transform .08s, box-shadow .08s, border-color .08s, background .08s; }
+.rt-bottom .rs-name { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rt-bottom .rs-meta { font-size: 10px; }
+.routine-slot.slot-neigong { border-top: 3px solid #f59e0b; background: #231d12; }
+.routine-slot.slot-qinggong { border-top: 3px solid #38bdf8; background: #121d23; }
+.routine-slot.slot-neigong .rs-idx, .routine-slot.slot-qinggong .rs-idx { font-size: 11px; width: auto; padding: 0 5px; border-radius: 8px; }
+.rt-side { width: 300px; justify-content: center; gap: 8px; }
+.rt-side .bar.hp { height: 20px; }
+.rt-side .bar.hp .bar-label { line-height: 19px; font-size: 12px; }
+.rt-side .bar.qi { height: 14px; }
+.rt-side .bar.qi .bar-label { line-height: 13px; font-size: 10.5px; }
+.rt-side .bar-fill { transition: width .1s linear; }
+.rt-side-row { display: flex; align-items: center; gap: 8px; }
+.rt-shield { font-size: 13px; color: #fcd34d; min-width: 42px; }
+.rt-meter { flex: 1; font-size: 11px; color: #fde68a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rt-side .controls { flex: 0 0 auto; }
+.rt-side .controls button { padding: 5px 10px; }
+
+/* 套路槽类型 */
+.badge.slot-move { background: #292524; border-color: #78716c; }
+.badge.slot-neigong { background: #451a03; border-color: #f59e0b; color: #fde68a; }
+.badge.slot-qinggong { background: #082f49; border-color: #38bdf8; color: #bae6fd; }
+.slots-list.typed { gap: 4px; }
+.slots-list.typed .slot-row { padding-top: 4px; padding-bottom: 4px; min-height: 44px; }
+.slot-seg-head { font-size: 11.5px; font-weight: 700; letter-spacing: 2px; margin: 4px 0 0; padding-left: 4px; }
+.slot-seg-head.seg-neigong { color: #fbbf24; }
+.slot-seg-head.seg-qinggong { color: #7dd3fc; }
+.slot-row.slot-neigong { border-color: #78350f; }
+.slot-row.slot-neigong.filled { border-left: 4px solid #f59e0b; background: #2a2114; }
+.slot-row.slot-qinggong { border-color: #0c4a6e; }
+.slot-row.slot-qinggong.filled { border-left: 4px solid #38bdf8; background: #14222a; }
+.slot-row.slot-neigong .slot-idx { background: #78350f; }
+.slot-row.slot-qinggong .slot-idx { background: #0c4a6e; }
+.slot-row.drag-bad { border-color: #ef4444; background: #3b0d0d; cursor: not-allowed; }
+.slot-row.dim { opacity: .35; }
+.slot-row.locked { opacity: .4; }
+/* 实时画面每帧都在移动视差层：CSS blur 会让每帧重新栅格化（软件渲染下掉到 ~30fps），改用透明度表现远近 */
+.rt-stage .dg-layer.far { filter: none; opacity: .62; }
+.rt-stage .dg-layer.mid { filter: none; opacity: .92; }

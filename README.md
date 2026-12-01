@@ -4,6 +4,8 @@
 
 v0.3 副本卷轴推进（战前排套路，进副本后锁定）。
 
+v0.4 实时战斗、开局三选一、8格类型槽（6招式+内功+轻功）。
+
 ## 在线游玩
 
 打开 [https://melocjy1204.github.io/wuxia-demo/](https://melocjy1204.github.io/wuxia-demo/)。

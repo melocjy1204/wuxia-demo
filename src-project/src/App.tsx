@@ -21,17 +21,18 @@ import {
   previewSequenceCombos,
   stageWaves,
   startStage,
-  createWaveBattle,
-  runToEnd,
-  resolveWaveVictory,
-  type WaveOutcome,
+  runStageHeadless,
+  canPlace,
+  quickEquipSlot,
+  draftPool,
+  type StageOutcome,
   rerollDraftCards,
   rollDraftCards
 } from './engine';
 import { generateRandomSeedString } from './rng';
 import type { ManualInstance, RunState, StageDef } from './types';
 import { InkTransition, Stage } from './Stage';
-import { DungeonScreen } from './Dungeon';
+import { RealtimeStage } from './RealtimeStage';
 import { ENEMY_LOOK, Figure } from './Figures';
 
 const REDUCED =
@@ -85,14 +86,14 @@ export default function App() {
   useEffect(() => {
     if (!location.hash.includes('debug')) return;
     (window as any).__wuxiaDebug = {
+      /** 按 id 摆套路：招式依次进招式槽，内功 / 轻功进各自的槽 */
       setRoutine(ids: string[]) {
         setRun((r) => {
           if (!r) return r;
           const lib: ManualInstance[] = ids.map((id, i) => ({ uid: `dbg_${i}`, id, level: 1 }));
-          const slotsCount = Math.max(r.slotsCount, ids.length);
-          const slots = lib.map((m) => m.uid) as Array<string | null>;
-          while (slots.length < slotsCount) slots.push(null);
-          return { ...r, library: lib, slots, slotsCount };
+          let slots: Array<string | null> = DATA.slots.map(() => null);
+          for (const m of lib) slots = quickEquipSlot(slots, lib, m.uid);
+          return { ...r, library: lib, slots };
         });
       },
       gotoVictory() {
@@ -105,13 +106,9 @@ export default function App() {
       clearStage() {
         setRun((r) => {
           if (!r) return r;
-          let cur = r.stage ? r : startStage(r);
-          for (let g = 0; g < 10 && cur.screen === 'stage' && cur.stage; g++) {
-            const res = runToEnd(createWaveBattle(cur), cur.rngState, cur.discoveredCombos);
-            if (res.battle.phase !== 'victory') return r;
-            cur = resolveWaveVictory(cur, res.battle, res.rngState, res.discovered).run;
-          }
-          return cur;
+          const cur = r.stage ? r : startStage(r);
+          const { outcome } = runStageHeadless(cur);
+          return outcome.next === 'defeat' ? r : outcome.run;
         });
       }
     };
@@ -182,7 +179,7 @@ export default function App() {
     navigate(() => setRun((r) => (r ? startStage(r) : r)));
   }
 
-  function handleStageEnd(out: WaveOutcome) {
+  function handleStageEnd(out: StageOutcome) {
     navigate(() => {
       markerFromRef.current = out.run.nodeIndex;
       setRun(out.run);
@@ -201,7 +198,7 @@ export default function App() {
   /** 拖到槽位 = 插入（其余顺移），不再交换 */
   function equipManualToSlot(uid: string, targetSlot: number) {
     if (!run) return;
-    setRun({ ...run, slots: insertIntoSlots(run.slots, uid, targetSlot) });
+    setRun({ ...run, slots: insertIntoSlots(run.slots, run.library, uid, targetSlot) });
   }
   function moveSlotTo(from: number, to: number) {
     if (!run || from === to) return;
@@ -215,9 +212,12 @@ export default function App() {
   }
   function quickEquip(uid: string) {
     if (!run || run.slots.includes(uid)) return;
-    const emptyIdx = run.slots.findIndex((s) => s === null);
-    if (emptyIdx !== -1) equipManualToSlot(uid, emptyIdx);
+    setRun({ ...run, slots: quickEquipSlot(run.slots, run.library, uid) });
   }
+  const canQuickEquip = (r: RunState, uid: string) => {
+    const inst = r.library.find((m) => m.uid === uid);
+    return !!inst && DATA.slots.some((_, i) => canPlace(inst.id, i) && r.slots[i] === null);
+  };
   function handleFuseClick(uid: string) {
     if (!run) return;
     if (!fusePickUid) return setFusePickUid(uid);
@@ -254,7 +254,7 @@ export default function App() {
     const cost = getRerollCost(run.wins, run.draftRerolls);
     if (run.gold < cost) return;
     const reward = DATA.chapter.rewards[run.draftRewardKind];
-    const { cards, nextRngState } = rerollDraftCards(run.draftCards, reward.rarity_bonus, run.rngState);
+    const { cards, nextRngState } = rerollDraftCards(run.draftCards, reward.rarity_bonus, run.rngState, draftPool(run.draftRewardKind));
     const nextRerolls = run.draftRerolls + 1;
     setRun({
       ...run,
@@ -344,7 +344,7 @@ export default function App() {
                 {fusePickUid ? (
                   <span className="hint jade">已选融合源，点另一本同名秘籍</span>
                 ) : (
-                  <span className="hint">拖到中间招式槽，或点「上阵」</span>
+                  <span className="hint">拖到同类型的槽（招式 / 内功 / 轻功），或点「上阵」</span>
                 )}
               </div>
               <div className="manual-grid">
@@ -375,19 +375,20 @@ export default function App() {
                     >
                       <div className="manual-head">
                         <span className="mname">{STYLE_EMOJI[def.style]} {def.name}</span>
-                        <span className="badge cost">费{def.cost}</span>
+                        {def.slot === 'move' && <span className="badge cost">费{def.cost}</span>}
                       </div>
                       <div className="badges">
-                        <span className={`badge phase-${def.phase}`}>{DATA.labels.phase[def.phase]}</span>
+                        <span className={`badge slot-${def.slot}`}>{DATA.labels.slot[def.slot]}</span>
+                        {def.slot === 'move' && <span className={`badge phase-${def.phase}`}>{DATA.labels.phase[def.phase]}</span>}
                         <span className="badge">{DATA.labels.rarity[String(def.rarity)]}</span>
                         <span className="badge lv">Lv.{inst.level}</span>
                         {def.heavy && <span className="badge heavy">重击</span>}
-                        {isEquipped && <span className="badge on">槽{equippedIdx + 1}</span>}
+                        {isEquipped && <span className="badge on">{DATA.slots[equippedIdx].type === 'move' ? `槽${equippedIdx + 1}` : '已装'}</span>}
                       </div>
                       <div className="mdesc">{def.desc}</div>
                       <div className="mbtns">
                         {!isEquipped ? (
-                          <button disabled={!run.slots.includes(null)} onClick={() => quickEquip(inst.uid)}>上阵</button>
+                          <button disabled={!canQuickEquip(run, inst.uid)} onClick={() => quickEquip(inst.uid)}>上阵</button>
                         ) : (
                           <button onClick={() => unequipSlot(equippedIdx)}>卸下</button>
                         )}
@@ -404,65 +405,74 @@ export default function App() {
               </div>
             </div>
 
-            {/* 中：招式槽 */}
+            {/* 中：套路槽（6 招式 + 内功 + 轻功，只能放同类型秘籍） */}
             <div className="panel col-slots">
               <div className="panel-head">
-                <h3>武学套路 <small>1 → {run.slotsCount} 依次出招</small></h3>
-                <span className="hint">可拖拽排序</span>
+                <h3>武学套路 <small>招式 1 → 6 依次循环出招 · 内功 / 轻功为被动</small></h3>
+                <span className="hint">拖拽排序 / 换装</span>
               </div>
-              <div className="slots-list" onDragOver={(e) => e.preventDefault()}>
+              <div className="slots-list typed" onDragOver={(e) => e.preventDefault()}>
                 {run.slots.map((uid, idx) => {
                   const inst = uid ? libMap.get(uid) : null;
                   const def = inst ? MANUAL_MAP[inst.id] : null;
+                  const layout = DATA.slots[idx];
+                  const type = layout.type;
+                  const dragId = dragPayload ? libMap.get(dragPayload.uid)?.id : undefined;
+                  const valid = dragId ? canPlace(dragId, idx) : true;
+                  const segStart = idx === 0 || DATA.slots[idx - 1].type !== type;
                   return (
-                    <div
-                      key={idx}
-                      draggable={!!inst}
-                      onDragStart={(e) => {
-                        if (inst) e.dataTransfer.setData('text/plain', inst.uid);
-                        if (inst) setDragPayload({ from: 'slot', index: idx, uid: inst.uid });
-                      }}
-                      onDragEnd={() => {
-                        setDragPayload(null);
-                        setDragOverSlot(null);
-                      }}
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        setDragOverSlot(idx);
-                      }}
-                      onDragLeave={() => setDragOverSlot(null)}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        setDragOverSlot(null);
-                        if (!dragPayload) return;
-                        if (dragPayload.from === 'library') equipManualToSlot(dragPayload.uid, idx);
-                        else moveSlotTo(dragPayload.index, idx);
-                        setDragPayload(null);
-                      }}
-                      className={`slot-row ${inst ? 'filled' : ''} ${dragOverSlot === idx ? 'drag-over' : ''} ${def ? `phase-${def.phase}` : ''}`}
-                    >
-                      <div className="slot-idx">{idx + 1}</div>
-                      {inst && def ? (
-                        <>
-                          <div className="slot-main">
-                            <div className="slot-name">
-                              {STYLE_EMOJI[def.style]} {def.name}
-                              <span className={`badge phase-${def.phase}`}>{DATA.labels.phase[def.phase]}</span>
-                              <span className="badge cost">费{def.cost}</span>
-                              <span className="badge lv">Lv.{inst.level}</span>
+                    <React.Fragment key={idx}>
+                      {segStart && type !== 'move' && <div className={`slot-seg-head seg-${type}`}>{DATA.labels.slot[type]}{type === 'neigong' ? ' · 被动属性' : ' · 身法 / 闪避'}</div>}
+                      <div
+                        draggable={!!inst}
+                        data-slot={idx}
+                        data-type={type}
+                        onDragStart={(e) => {
+                          if (inst) e.dataTransfer.setData('text/plain', inst.uid);
+                          if (inst) setDragPayload({ from: 'slot', index: idx, uid: inst.uid });
+                        }}
+                        onDragEnd={() => {
+                          setDragPayload(null);
+                          setDragOverSlot(null);
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          setDragOverSlot(idx);
+                        }}
+                        onDragLeave={() => setDragOverSlot(null)}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          setDragOverSlot(null);
+                          if (!dragPayload) return;
+                          if (dragPayload.from === 'library') equipManualToSlot(dragPayload.uid, idx);
+                          else moveSlotTo(dragPayload.index, idx);
+                          setDragPayload(null);
+                        }}
+                        className={`slot-row slot-${type} ${inst ? 'filled' : ''} ${dragOverSlot === idx ? (valid ? 'drag-over' : 'drag-bad') : ''} ${dragPayload && !valid ? 'dim' : ''} ${!layout.unlocked ? 'locked' : ''} ${def ? `phase-${def.phase}` : ''}`}
+                      >
+                        <div className="slot-idx">{type === 'move' ? idx + 1 : DATA.labels.slot[type].slice(0, 1)}</div>
+                        {inst && def ? (
+                          <>
+                            <div className="slot-main">
+                              <div className="slot-name">
+                                {STYLE_EMOJI[def.style]} {def.name}
+                                {type === 'move' && <span className={`badge phase-${def.phase}`}>{DATA.labels.phase[def.phase]}</span>}
+                                {type === 'move' && <span className="badge cost">费{def.cost}</span>}
+                                <span className="badge lv">Lv.{inst.level}</span>
+                              </div>
+                              <div className="slot-desc">{def.desc}</div>
                             </div>
-                            <div className="slot-desc">{def.desc}</div>
-                          </div>
-                          <div className="slot-btns">
-                            <button disabled={idx === 0} onClick={() => moveSlotTo(idx, idx - 1)}>▲</button>
-                            <button disabled={idx === run.slots.length - 1} onClick={() => moveSlotTo(idx, idx + 1)}>▼</button>
-                            <button onClick={() => unequipSlot(idx)}>✕</button>
-                          </div>
-                        </>
-                      ) : (
-                        <span className="slot-empty">空槽（战斗中跳过，可拖入秘籍）</span>
-                      )}
-                    </div>
+                            <div className="slot-btns">
+                              {type === 'move' && <button disabled={idx === 0} onClick={() => moveSlotTo(idx, idx - 1)}>▲</button>}
+                              {type === 'move' && <button disabled={DATA.slots[idx + 1]?.type !== 'move'} onClick={() => moveSlotTo(idx, idx + 1)}>▼</button>}
+                              <button onClick={() => unequipSlot(idx)}>✕</button>
+                            </div>
+                          </>
+                        ) : (
+                          <span className="slot-empty">{!layout.unlocked ? '未解锁' : type === 'move' ? '空招式槽（拖入招式秘籍）' : `空${DATA.labels.slot[type]}槽（只能放${DATA.labels.slot[type]}）`}</span>
+                        )}
+                      </div>
+                    </React.Fragment>
                   );
                 })}
               </div>
@@ -491,7 +501,7 @@ export default function App() {
             {/* 右：对手情报 / 离店 */}
             <div className="col-right">
               {stageDef ? (
-                <StageIntel stage={stageDef} alertBonus={alertBonus} onEnter={handleEnterStage} />
+                <StageIntel stage={stageDef} alertBonus={alertBonus} onEnter={handleEnterStage} canEnter={run.slots.some((u, i) => u && DATA.slots[i].type === 'move')} />
               ) : (
                 <div className="panel enemy-intel">
                   <div className="inn-art">🏮🍵🏮</div>
@@ -516,14 +526,11 @@ export default function App() {
       );
     } else if (run.screen === 'stage' && run.stage) {
       content = (
-        <DungeonScreen
+        <RealtimeStage
           key={`${run.nodeIndex}`}
           run={run}
-          setRun={(fn) => setRun((r) => (r ? fn(r) : r))}
-          hud={hud}
-          hudFor={(hp) => <TopHud run={{ ...run, hp }} onRestart={handleReturnToTitleKeepSeed} />}
-          onStageEnd={handleStageEnd}
-          onDefeat={handleReturnToTitleKeepSeed}
+          onEnd={handleStageEnd}
+          onQuit={handleReturnToTitleKeepSeed}
         />
       );
     } else if (run.screen === 'draft') {
@@ -536,10 +543,11 @@ export default function App() {
         <div className="screen draft-screen">
           {hud}
           <div className="draft-head">
-            <div className="draft-title">{run.draftRewardKind === 'boss' ? '关底研习' : '精英战利品'} · 三选一</div>
+            <div className="draft-title">{run.draftRewardKind === 'start' ? '初入江湖 · 择一门入门武学' : run.draftRewardKind === 'boss' ? '关底研习' : '精英战利品'} · 三选一</div>
             <div className="draft-reward">
-              {run.draftRewardKind === 'boss' ? `副本告破 · 获得 🪙${reward.gold} 银两 · 招式槽 +1 · ` : '副本中击败精英所得 · '}
-              稀有度提升{run.draftQueue.length > 0 ? ` · 之后还有 ${run.draftQueue.length} 次研习` : ''}
+              {run.draftRewardKind === 'start'
+                ? '选一本收入藏经阁，随后在编排页拖进招式槽，按「开战」出发'
+                : <>{run.draftRewardKind === 'boss' ? `副本告破 · 获得 🪙${reward.gold} 银两 · ` : '副本中击败精英所得 · '}稀有度提升{run.draftQueue.length > 0 ? ` · 之后还有 ${run.draftQueue.length} 次研习` : ''}</>}
             </div>
           </div>
           {(run.draftRerolls >= 2 || isLibraryFull) && (
@@ -560,30 +568,30 @@ export default function App() {
                   <div className="dc-style">{STYLE_EMOJI[def.style]}</div>
                   <div className="dc-name">{def.name}</div>
                   <div className="badges center">
-                    <span className={`badge phase-${def.phase}`}>{DATA.labels.phase[def.phase]}</span>
+                    <span className={`badge slot-${def.slot}`}>{DATA.labels.slot[def.slot]}</span>
+                    {def.slot === 'move' && <span className={`badge phase-${def.phase}`}>{DATA.labels.phase[def.phase]}</span>}
                     <span className="badge">{DATA.labels.rarity[String(def.rarity)]}</span>
-                    <span className="badge">{DATA.labels.style[def.style]}</span>
-                    <span className="badge cost">费{def.cost}</span>
+                    {def.slot === 'move' && <span className="badge cost">费{def.cost}</span>}
                     {def.heavy && <span className="badge heavy">重击</span>}
                     {card.locked && <span className="badge lv">已锁定</span>}
                   </div>
                   <p className="dc-desc">{def.desc}</p>
                   <div className="dc-btns">
                     <button className="primary" disabled={isLibraryFull} onClick={() => handlePickDraftCard(card.id)}>收入藏经阁</button>
-                    <button disabled={!card.locked && run.gold < LOCK_COST} onClick={() => handleToggleLockDraftCard(card.id)}>
+                    {run.draftRewardKind !== 'start' && <button disabled={!card.locked && run.gold < LOCK_COST} onClick={() => handleToggleLockDraftCard(card.id)}>
                       {card.locked ? '取消锁定（免费）' : `锁定（${LOCK_COST} 银两）`}
-                    </button>
+                    </button>}
                   </div>
                 </div>
               );
             })}
           </div>
-          <div className="draft-actions">
+          {run.draftRewardKind !== 'start' && <div className="draft-actions">
             <button disabled={run.gold < rerollCost} onClick={handleRerollDraft}>
               🔄 重抽未锁定（{rerollCost} 银两 · 已重抽 {run.draftRerolls} 次）
             </button>
             <button onClick={handleSkipDraft}>跳过选卡（+{SKIP_BONUS} 银两）</button>
-          </div>
+          </div>}
           <div className="lib-strip">
             <span className="lib-strip-title">藏经阁 {run.library.length}/{MAX_LIBRARY_SIZE}{fusePickUid ? ' · 已选融合源' : ''}</span>
             {run.library.map((inst) => {
@@ -874,11 +882,11 @@ function MapScreen({
 }
 
 function intentsBrief(id: string, alertBonus: number) {
-  return DATA.enemies[id].intents.map((it) => formatIntent(it, alertBonus, 0).replace(/（.*?）/, '')).join(' → ');
+  return DATA.enemies[id].intents.map((it) => formatIntent(it, alertBonus).replace(/（.*?）/, '')).join(' → ');
 }
 
 /** 编排页右栏：副本情报（波次构成、关底首领），用于进副本前定套路 */
-function StageIntel({ stage, alertBonus, onEnter }: { stage: StageDef; alertBonus: number; onEnter: () => void }) {
+function StageIntel({ stage, alertBonus, onEnter, canEnter }: { stage: StageDef; alertBonus: number; onEnter: () => void; canEnter: boolean }) {
   const waves = stageWaves(stage);
   const boss = waves[waves.length - 1];
   const pills = stage.events.filter((e) => e.type === 'pickup' && e.kind === 'pill').length;
@@ -912,11 +920,11 @@ function StageIntel({ stage, alertBonus, onEnter }: { stage: StageDef; alertBonu
             const d = DATA.enemies[id];
             return (
               <div key={id} className="si-boss-one">
-                <b>{d.name}</b> 生命 {d.hp}{d.boss ? ' · 30% 抵抗点穴' : ''}
+                <b>{d.name}</b> 生命 {d.hp} · 每 {d.rt.interval}s 出手{d.boss ? ` · ${Math.round(DATA.realtime.bossResist * 100)}% 抵抗点穴` : ''}
                 <div className="si-intents">{intentsBrief(id, alertBonus)}</div>
                 {d.phases?.map((p, k) => (
                   <div key={k} className="si-phase">
-                    ⚠ {'hpBelow' in p.when ? `半血以下` : '同伴倒下后'}「{p.name}」{p.shield ? `+${p.shield} 护体，` : ''}{p.intents.map((it) => formatIntent(it, alertBonus, 0).replace(/（.*?）/, '')).join(' → ')}
+                    ⚠ {'hpBelow' in p.when ? `半血以下` : '同伴倒下后'}「{p.name}」{p.shield ? `+${p.shield} 护体，` : ''}{p.intents.map((it) => formatIntent(it, alertBonus).replace(/（.*?）/, '')).join(' → ')}
                   </div>
                 ))}
               </div>
@@ -924,9 +932,9 @@ function StageIntel({ stage, alertBonus, onEnter }: { stage: StageDef; alertBonu
           })}
         </div>
       </div>
-      <div className="si-rules">波次间：气血不回（靠丹药）、内力 +2 带走、⚡蓄势槽保留；精英战利品出副本后再研习。</div>
+      <div className="si-rules">实时战斗：主角自动前进、接敌即打，打完继续跑；内力随时间回复，不够就「断招」。波次间气血 / 内力 / ⚡蓄势都带走；过关调息回 {Math.round(DATA.realtime.stageHeal * 100)}% 气血。</div>
       <div className="si-lock">🔒 进入后套路锁定，直到关底告破</div>
-      <button className="primary big" onClick={onEnter}>⚔ 进入副本</button>
+      <button className="primary big" disabled={!canEnter} onClick={onEnter}>{canEnter ? '⚔ 开战' : '先把招式秘籍拖进招式槽'}</button>
     </div>
   );
 }

@@ -1,5 +1,34 @@
 export type Phase = 'opener' | 'link' | 'finisher' | 'art';
-export type Style = 'fist' | 'palm' | 'sword' | 'finger' | 'leg' | 'inner';
+export type Style = 'fist' | 'palm' | 'sword' | 'finger' | 'leg' | 'inner' | 'light';
+/** 槽位类型：招式（进套路循环）/ 内功（被动）/ 轻功（移动与闪避） */
+export type SlotType = 'move' | 'neigong' | 'qinggong';
+
+/** 被动属性（内功 / 轻功）：开战时汇总成一份「副属性」（≈ Dwarves DwarfHelpers.GetSecondaryStats） */
+export interface PassiveDef {
+  maxQi?: number;
+  /** 回气速度加成（0.3 = +30%） */
+  qiRegen?: number;
+  maxHp?: number;
+  crit?: number;
+  critMult?: number;
+  /** 每隔 shieldEvery 秒自生 shieldValue 护体 */
+  shieldEvery?: number;
+  shieldValue?: number;
+  /** 跑速加成（0.3 = +30%） */
+  speed?: number;
+  /** 闪避敌方攻击的概率 */
+  dodge?: number;
+  /** 闪避成功回复内力 */
+  dodgeQi?: number;
+  /** 接敌突进（≈ DwarfCombat.Charge），首招前摇减半 */
+  dash?: boolean;
+}
+
+export interface SlotDef {
+  type: SlotType;
+  /** 是否已解锁（设计上以后用点数解锁；demo 全开） */
+  unlocked: boolean;
+}
 export type Rarity = 1 | 2 | 3;
 
 export type WhenCondition =
@@ -27,11 +56,23 @@ export interface ManualDef {
   name: string;
   phase: Phase;
   style: Style;
+  slot: SlotType;
+  /** 可出现在开局三选一 */
+  starter?: boolean;
+  passive?: PassiveDef;
   heavy: boolean;
   cost: number;
   rarity: Rarity;
   effects: EffectDef[];
   desc: string;
+  /** 实时：起手（前摇）毫秒 —— 对应 Dwarves 大招 RotateArms 的 targetTime */
+  windup: number;
+  /** 实时：收势（后摇）毫秒 —— 对应 BodyAnimation.Attack 设置的 restoreTime；命中可提前取消 */
+  recover: number;
+  /** 实时：出手距离（px，心法 = 0 不需要目标在身前；'all' 招式另作横扫半径） */
+  range: number;
+  /** 实时：击退冲量（px/s，除以目标质量） */
+  knock: number;
 }
 
 export interface SequenceComboDef {
@@ -72,9 +113,28 @@ export interface EnemyPhaseDef {
   shield?: number;
 }
 
+/** 实时战斗参数（对应 Dwarves DwarfStats/CombatStats 的攻速、射程、移速、质量、抗性、赏金） */
+export interface EnemyRtDef {
+  /** 两次出手的间隔（秒）—— 对应 100/attackSpeed */
+  interval: number;
+  /** 攻击前摇（秒），期间头顶亮红光作预警 */
+  windup: number;
+  /** 攻击距离（px） */
+  range: number;
+  /** 行军速度（px/s） */
+  speed: number;
+  /** 质量（击退 = 冲量 / 质量） */
+  mass: number;
+  /** 外功抗性值：抗性% = 1 − 200/(200+armor)，上限 95% */
+  armor?: number;
+  /** 击杀赏金（银两） */
+  bounty: number;
+}
+
 export interface EnemyDef {
   name: string;
   hp: number;
+  rt: EnemyRtDef;
   elite?: boolean;
   boss?: boolean;
   intents: IntentDef[];
@@ -136,9 +196,11 @@ export interface RunState {
   maxHp: number;
   maxQi: number;
   gold: number;
+  /** 已解锁槽数（DATA.slots 里 unlocked 的个数；demo 全开 = 8） */
   slotsCount: number;
   library: ManualInstance[];
-  slots: Array<string | null>; // length === slotsCount, stores uid or null
+  /** 长度 = DATA.slots.length（6 招式 + 内功 + 轻功），存 uid 或 null */
+  slots: Array<string | null>;
   discoveredCombos: string[];
   wins: number;
   lockedCardId: string | null;
@@ -147,94 +209,59 @@ export interface RunState {
   // Draft screen state
   draftCards: DraftCard[];
   draftRerolls: number;
-  draftRewardKind: 'elite' | 'boss';
+  draftRewardKind: 'start' | 'elite' | 'boss';
   /** 副本结束后还待领取的三选一（关底一次 + 每个精英一次）。副本内不抽卡、不改套路。 */
   draftQueue: Array<'elite' | 'boss'>;
   stage: StageProgress | null;
 }
 
-export type FloatingTarget = 'player' | 'enemy' | 'banner';
-
-export interface BattleEvent {
-  type:
-    | 'turn_start'
-    | 'cast'
-    | 'fizzle'
-    | 'damage'
-    | 'true_damage'
-    | 'heal'
-    | 'shield'
-    | 'qi'
-    | 'focus'
-    | 'status'
-    | 'dianxue_resist'
-    | 'dianxue_closed'
-    | 'dianxue_crit'
-    | 'execute'
-    | 'combo_trigger'
-    | 'enemy_skip'
-    | 'enemy_action'
-    | 'enemy_down'
-    | 'phase_change'
-    | 'victory'
-    | 'defeat';
-  text: string;
-  floatTarget?: FloatingTarget;
-  floatText?: string;
-  floatKind?: 'dmg' | 'crit' | 'heal' | 'shield' | 'qi' | 'status' | 'combo' | 'warn';
-  slotIndex?: number;
-  /** 受击敌人下标（enemies[i]） */
-  targetIndex?: number;
-  /** 行动敌人下标 */
-  actorIndex?: number;
-}
-
-export interface BattlePlayerState {
-  hp: number;
-  maxHp: number;
-  qi: number;
-  maxQi: number;
+/** 实时战斗全局参数（数值都在 data.ts，引擎里不写死） */
+export interface RealtimeConfig {
+  /** 固定步长频率（Hz） */
+  hz: number;
+  /** Dwarves 每 0.1s 结算一次状态与回蓝（UpdateTimers / UpdateMana） */
+  tick: number;
+  heroSpeed: number;
+  heroAccel: number;
+  heroDecel: number;
+  heroMass: number;
+  heroRange: number;
+  startQi: number;
+  /** 每个 0.1s tick 回复的内力 */
+  qiRegenTick: number;
   critRate: number;
-  shield: number;
-  combo: number;
-  focus: boolean;
-  attackPlayedThisTurn: number;
-  seqIds: string[];
-  seqCombosTriggeredThisTurn: string[];
-  lastSkillDamage: number;
-}
-
-export interface BattleEnemyState {
-  id: string;
-  name: string;
-  hp: number;
-  maxHp: number;
-  shield: number;
-  poxian: number;
-  dianxueLayers: Array<1 | 2>;
-  dianxueAppliedCount: number;
-  chargeMult: 0 | 1.5 | 2;
-  intentIndex: number;
-  intents: IntentDef[];
-  elite: boolean;
-  boss: boolean;
-  alertBoost: number;
-  phase: number;
-  phaseName: string | null;
-  down: boolean;
-}
-
-export interface BattleState {
-  turn: number;
-  phase: 'turn_start' | 'player_action' | 'enemy_action' | 'victory' | 'defeat';
-  slotCursor: number;
-  activeSlotIndex: number | null;
-  enemyCursor: number;
-  slots: Array<ManualInstance | null>;
-  player: BattlePlayerState;
-  enemies: BattleEnemyState[];
-  meterProgress: Record<string, Record<string, number>>;
-  newlyDiscoveredCombos: string[];
-  defeatReason: string | null;
-  waveKind: WaveKind;
+  critMult: number;
+  /** 连击窗口（秒）：窗口内没有新命中则连击清零、绝学序列断开 */
+  comboWindow: number;
+  /** 过关调息回复的最大气血比例 */
+  stageHeal: number;
+  /** 连击加成：每层连击伤害 +x（加算，≈ GetCombatDamageMultiplier 里的叠层加成），上限 comboDmgCap */
+  comboDmgPerStack: number;
+  comboDmgCap: number;
+  /** 命中后收势缩短到原来的比例（命中取消） */
+  hitCancel: number;
+  /** 断招踉跄时长（秒） */
+  staggerTime: number;
+  shieldDuration: number;
+  focusDuration: number;
+  poxianDuration: number;
+  poxianPerStack: number;
+  poxianCap: number;
+  dianxueDuration: number;
+  bossResist: number;
+  executeStacks: number;
+  executeHp: number;
+  aggroRange: number;
+  engageRange: number;
+  stopDist: number;
+  allySpacing: number;
+  friction: number;
+  enrageAfter: number;
+  enrageEvery: number;
+  enrageStep: number;
+  juexueTime: number;
+  bossIntro: number;
+  phaseRoar: number;
+  bulletTime: number;
+  enemyDmgScale: number;
 }

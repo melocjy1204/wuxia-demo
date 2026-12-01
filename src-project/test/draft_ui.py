@@ -7,7 +7,7 @@ with sync_playwright() as p:
     pg.goto('file:///workspace/wuxia-web-demo/wuxia-demo.html#debug')
     pg.locator('input').first.fill('20261201')
     pg.get_by_text('踏入风陵渡').click(); pg.wait_for_selector('.chapter-card'); pg.wait_for_timeout(300); pg.locator('.chapter-card').click()
-    pg.wait_for_selector('.map-marker.arrived'); pg.get_by_role('button', name='前往').click(); pg.wait_for_selector('.prep-screen')
+    pg.wait_for_selector('.draft-screen'); pg.wait_for_timeout(500); pg.locator('.draft-card button.primary').first.click(); pg.wait_for_selector('.prep-screen')
     pg.evaluate("window.__wuxiaDebug.setRoutine(['tuna','luohan','jinzhong','kaishan','lianhuan'])")
     pg.evaluate("window.__wuxiaDebug.clearStage()")
     pg.wait_for_selector('.draft-screen'); pg.wait_for_timeout(600)
@@ -20,9 +20,12 @@ with sync_playwright() as p:
     for k in range(2):
         btn = pg.get_by_role('button', name=re.compile('重抽未锁定'))
         print('reroll btn:', btn.inner_text()); btn.click(); pg.wait_for_timeout(150); print(' -> gold', gold())
-    pg.screenshot(path='shots/dungeon/draft-lock-reroll.png')
+    pg.screenshot(path='shots/realtime/draft-lock-reroll.png')
     pg.get_by_text('跳过选卡').click(); pg.wait_for_timeout(900)
-    print('second draft (elite loot):', st())
+    print('second draft (boss #2):', st())
+    assert st()[0] == 'boss'
+    pg.get_by_text('跳过选卡').click(); pg.wait_for_timeout(900)
+    print('third draft (elite loot):', st())
     assert st()[0] == 'elite'
     pg.get_by_text('跳过选卡').click(); pg.wait_for_timeout(1200)
     print('back on map:', pg.locator('.map-screen').count() == 1, 'alert:', pg.get_by_text('敌军警觉').count() > 0)
