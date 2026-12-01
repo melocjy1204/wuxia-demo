@@ -10,6 +10,9 @@ import type {
   ManualInstance,
   RunState,
   SequenceComboDef,
+  StageDef,
+  StageEventDef,
+  WaveKind,
   WhenCondition
 } from './types';
 
@@ -54,8 +57,9 @@ export function createInitialRun(seed: string): RunState {
     nextUid: 5,
     draftCards: [],
     draftRerolls: 0,
-    draftRewardKind: 'battle',
-    lastVictoryNodeKind: null
+    draftRewardKind: 'elite',
+    draftQueue: [],
+    stage: null
   };
 }
 
@@ -204,34 +208,73 @@ export function forgetManual(run: RunState, uid: string): RunState {
   };
 }
 
-export function createBattleState(run: RunState, nodeIndex: number): BattleState {
-  const node = DATA.chapter.nodes[nodeIndex];
-  if (!node || !node.enemy) {
-    throw new Error('Invalid battle node');
-  }
-  const enemyDef = DATA.enemies[node.enemy];
-  const libMap = new Map(run.library.map((m) => [m.uid, m]));
-  const slots = run.slots.map((uid) => (uid ? libMap.get(uid) ?? null : null));
+// ======================= 副本 / 遭遇战 =======================
 
+/** 第一波开场内力（与旧版单场开局一致） */
+export const START_QI = 3;
+/** 波次之间喘息回气 */
+export const WAVE_QI_REGEN = 2;
+
+export function freshMeter(): Record<string, Record<string, number>> {
   const meterProgress: Record<string, Record<string, number>> = {};
   for (const combo of DATA.combos) {
     if (combo.type === 'meter') {
-      meterProgress[combo.id] = Object.fromEntries(
-        Object.keys(combo.quotas).map((k) => [k, 0])
-      );
+      meterProgress[combo.id] = Object.fromEntries(Object.keys(combo.quotas).map((k) => [k, 0]));
     }
   }
+  return meterProgress;
+}
 
+function makeEnemy(id: string, alert: boolean): BattleEnemyState {
+  const def = DATA.enemies[id];
+  if (!def) throw new Error(`Unknown enemy ${id}`);
+  return {
+    id,
+    name: def.name,
+    hp: def.hp,
+    maxHp: def.hp,
+    shield: 0,
+    poxian: 0,
+    dianxueLayers: [],
+    dianxueAppliedCount: 0,
+    chargeMult: 0,
+    intentIndex: 0,
+    intents: def.intents,
+    elite: !!def.elite,
+    boss: !!def.boss,
+    alertBoost: alert ? 2 : 0,
+    phase: 0,
+    phaseName: null,
+    down: false
+  };
+}
+
+/**
+ * 建立一场遭遇战（1~3 名敌人）。
+ * opts.qi：开场内力（副本内跨波次携带）；opts.meter：蓄势槽进度（副本内携带）。
+ */
+export function createEncounter(
+  run: RunState,
+  enemyIds: string[],
+  opts: { qi?: number; meter?: Record<string, Record<string, number>>; waveKind?: WaveKind } = {}
+): BattleState {
+  if (enemyIds.length < 1 || enemyIds.length > 3) throw new Error('encounter needs 1..3 enemies');
+  const libMap = new Map(run.library.map((m) => [m.uid, m]));
+  const slots = run.slots.map((uid) => (uid ? libMap.get(uid) ?? null : null));
+  const meterProgress = opts.meter
+    ? Object.fromEntries(Object.entries(opts.meter).map(([k, v]) => [k, { ...v }]))
+    : freshMeter();
   return {
     turn: 0,
     phase: 'turn_start',
     slotCursor: 0,
     activeSlotIndex: null,
+    enemyCursor: 0,
     slots,
     player: {
       hp: run.hp,
       maxHp: run.maxHp,
-      qi: 3,
+      qi: Math.min(run.maxQi, opts.qi ?? START_QI),
       maxQi: run.maxQi,
       critRate: 0.1,
       shield: 0,
@@ -242,26 +285,11 @@ export function createBattleState(run: RunState, nodeIndex: number): BattleState
       seqCombosTriggeredThisTurn: [],
       lastSkillDamage: 0
     },
-    enemy: {
-      id: node.enemy,
-      name: enemyDef.name,
-      hp: enemyDef.hp,
-      maxHp: enemyDef.hp,
-      shield: 0,
-      poxian: 0,
-      dianxueLayers: [],
-      dianxueAppliedCount: 0,
-      chargeMult: 0,
-      intentIndex: 0,
-      intents: enemyDef.intents,
-      elite: !!enemyDef.elite,
-      boss: !!enemyDef.boss,
-      alertBoost: run.enemyAlert ? 2 : 0
-    },
+    enemies: enemyIds.map((id) => makeEnemy(id, run.enemyAlert)),
     meterProgress,
     newlyDiscoveredCombos: [],
     defeatReason: null,
-    rewardKind: node.kind === 'elite' ? 'elite' : node.kind === 'boss' ? 'boss' : 'battle'
+    waveKind: opts.waveKind ?? 'minion'
   };
 }
 
@@ -273,16 +301,22 @@ function cloneBattle(b: BattleState): BattleState {
       seqIds: [...b.player.seqIds],
       seqCombosTriggeredThisTurn: [...b.player.seqCombosTriggeredThisTurn]
     },
-    enemy: {
-      ...b.enemy,
-      dianxueLayers: [...b.enemy.dianxueLayers]
-    },
+    enemies: b.enemies.map((e) => ({ ...e, dianxueLayers: [...e.dianxueLayers] })),
     meterProgress: Object.fromEntries(
       Object.entries(b.meterProgress).map(([k, v]) => [k, { ...v }])
     ),
     newlyDiscoveredCombos: [...b.newlyDiscoveredCombos]
   };
 }
+
+/** 目标规则：最前方 = enemies 中下标最小的存活者（站位离主角最近） */
+export function frontIndex(b: BattleState): number {
+  return b.enemies.findIndex((e) => e.hp > 0);
+}
+function aliveIdx(b: BattleState): number[] {
+  return b.enemies.map((e, i) => (e.hp > 0 ? i : -1)).filter((i) => i >= 0);
+}
+const multi = (b: BattleState) => b.enemies.length > 1;
 
 function nextNonEmptySlot(slots: Array<ManualInstance | null>, start: number): number {
   for (let i = start; i < slots.length; i++) {
@@ -306,6 +340,7 @@ function checkWhen(
 
 function applyDianxue(
   enemy: BattleEnemyState,
+  idx: number,
   count: number,
   rng: SeededRng,
   events: BattleEvent[]
@@ -317,7 +352,8 @@ function applyDianxue(
         text: `${enemy.name}「抵抗点穴」！`,
         floatTarget: 'enemy',
         floatText: '抵抗点穴',
-        floatKind: 'warn'
+        floatKind: 'warn',
+        targetIndex: idx
       });
       continue;
     }
@@ -327,7 +363,8 @@ function applyDianxue(
         text: `${enemy.name}「穴道已闭」，无法再被点穴！`,
         floatTarget: 'enemy',
         floatText: '穴道已闭',
-        floatKind: 'warn'
+        floatKind: 'warn',
+        targetIndex: idx
       });
       continue;
     }
@@ -339,9 +376,58 @@ function applyDianxue(
       text: `${enemy.name}被点穴（第 ${tier} 次${tier === 2 ? '·弱化' : ''}）`,
       floatTarget: 'enemy',
       floatText: tier === 1 ? '点穴' : '点穴(弱)',
-      floatKind: 'status'
+      floatKind: 'status',
+      targetIndex: idx
     });
   }
+}
+
+/** 新倒下的敌人记一条 enemy_down（表演用），并清掉其身上状态 */
+function markDowns(b: BattleState, events: BattleEvent[], slotIndex?: number) {
+  b.enemies.forEach((e, i) => {
+    if (e.hp <= 0 && !e.down) {
+      e.down = true;
+      e.shield = 0;
+      e.poxian = 0;
+      e.dianxueLayers = [];
+      e.chargeMult = 0;
+      const nf = frontIndex(b);
+      events.push({
+        type: 'enemy_down',
+        slotIndex,
+        targetIndex: i,
+        text: `${e.name} 倒下！${nf !== -1 ? `下一个对手：${b.enemies[nf].name}` : ''}`
+      });
+    }
+  });
+}
+
+/** 首领/精英阶段转换：生命跌破阈值或同伴倒下时切换意图循环 */
+function checkPhases(b: BattleState, events: BattleEvent[]) {
+  b.enemies.forEach((e, i) => {
+    if (e.hp <= 0) return;
+    const phases = DATA.enemies[e.id]?.phases;
+    if (!phases || e.phase >= phases.length) return;
+    const ph = phases[e.phase];
+    const trig =
+      'hpBelow' in ph.when
+        ? e.hp <= e.maxHp * ph.when.hpBelow
+        : b.enemies.some((o, j) => j !== i && o.hp <= 0);
+    if (!trig) return;
+    e.phase += 1;
+    e.phaseName = ph.name;
+    e.intents = ph.intents;
+    e.intentIndex = 0;
+    if (ph.shield) e.shield += ph.shield;
+    events.push({
+      type: 'phase_change',
+      targetIndex: i,
+      text: `${e.name}${ph.shout}进入「${ph.name}」${ph.shield ? `，获得 ${ph.shield} 护体` : ''}，意图改变！`,
+      floatTarget: 'banner',
+      floatText: ph.name,
+      floatKind: 'warn'
+    });
+  });
 }
 
 function resolveEffects(
@@ -375,94 +461,99 @@ function resolveEffects(
     isComboEffect,
     slotIndex
   } = opts;
-  const { player, enemy } = b;
+  const { player } = b;
   let totalDamageDealt = 0;
 
   for (const eff of effects) {
-    if (enemy.hp <= 0) break;
-    if (!checkWhen(eff.when, isOpener, player.combo, enemy.poxian)) continue;
+    const fi = frontIndex(b);
+    const targeted = eff.op === 'damage' || eff.op === 'true_damage' || eff.op === 'status';
+    // 场上已无敌人：只结算自身效果（回气/回血/护体等）
+    if (fi === -1 && targeted) continue;
+    if (!checkWhen(eff.when, isOpener, player.combo, fi === -1 ? 0 : b.enemies[fi].poxian)) continue;
 
     switch (eff.op) {
       case 'damage': {
         const hits = eff.hits ?? 1;
         for (let h = 0; h < hits; h++) {
-          if (enemy.hp <= 0) break;
-          // 1. 基础值
-          const base = eff.value + (eff.per_combo ?? 0) * player.combo;
-          // 2. 功力加成（加算封顶 +150%）
-          const gongliExtra = Math.min(1.5, masteryExtra + (usedFocus ? 0.5 : 0));
-          const gongliMult = 1 + gongliExtra;
-          // 3. 破势加成（加算封顶 +150%）
-          const consumedPoxian = enemy.poxian;
-          enemy.poxian = 0;
-          const poshiMult = 1 + Math.min(consumedPoxian * 0.25, 1.5);
-          // 4. 承势倍率
-          const chengshiMult = linkMult;
-          // 5. 暴击倍率（绝学不暴击）
-          const critMult = isComboEffect ? 1 : manualCritMult;
-          // 6. 伤害结算
-          const rawDmg = Math.round(
-            base * gongliMult * poshiMult * chengshiMult * critMult
-          );
-          const shieldAbs = Math.min(enemy.shield, rawDmg);
-          enemy.shield -= shieldAbs;
-          const hpDmg = rawDmg - shieldAbs;
-          enemy.hp = Math.max(0, enemy.hp - hpDmg);
-          totalDamageDealt += rawDmg;
+          // 每段重新取目标：前一段打死了最前的敌人，剩余段顺延到下一个
+          const targets = eff.target === 'all' ? aliveIdx(b) : [frontIndex(b)].filter((i) => i !== -1);
+          if (targets.length === 0) break;
+          for (const ti of targets) {
+            const enemy = b.enemies[ti];
+            // 1. 基础值
+            const base = eff.value + (eff.per_combo ?? 0) * player.combo;
+            // 2. 功力加成（加算封顶 +150%）
+            const gongliExtra = Math.min(1.5, masteryExtra + (usedFocus ? 0.5 : 0));
+            const gongliMult = 1 + gongliExtra;
+            // 3. 破势加成（加算封顶 +150%）——消耗的是被打的这个敌人身上的破绽
+            const consumedPoxian = enemy.poxian;
+            enemy.poxian = 0;
+            const poshiMult = 1 + Math.min(consumedPoxian * 0.25, 1.5);
+            // 4. 承势倍率
+            const chengshiMult = linkMult;
+            // 5. 暴击倍率（绝学不暴击）
+            const critMult = isComboEffect ? 1 : manualCritMult;
+            // 6. 伤害结算
+            const rawDmg = Math.round(base * gongliMult * poshiMult * chengshiMult * critMult);
+            const shieldAbs = Math.min(enemy.shield, rawDmg);
+            enemy.shield -= shieldAbs;
+            const hpDmg = rawDmg - shieldAbs;
+            enemy.hp = Math.max(0, enemy.hp - hpDmg);
+            totalDamageDealt += rawDmg;
 
-          const tags: string[] = [];
-          if (critMult > 1) tags.push(`暴击×${critMult}`);
-          if (consumedPoxian > 0) tags.push(`破势+${consumedPoxian}层`);
-          if (chengshiMult < 1) tags.push('接不上×0.5');
-          if (usedFocus) tags.push('凝神');
-          const tagStr = tags.length ? `（${tags.join('、')}）` : '';
+            const tags: string[] = [];
+            if (critMult > 1) tags.push(`暴击×${critMult}`);
+            if (consumedPoxian > 0) tags.push(`破势+${consumedPoxian}层`);
+            if (chengshiMult < 1) tags.push('接不上×0.5');
+            if (usedFocus) tags.push('凝神');
+            const tagStr = tags.length ? `（${tags.join('、')}）` : '';
 
-          events.push({
-            type: 'damage',
-            slotIndex,
-            text: `造成 ${rawDmg} 伤害${shieldAbs > 0 ? `（护体抵消 ${shieldAbs}）` : ''}${tagStr}`,
-            floatTarget: 'enemy',
-            floatText: critMult > 1 ? `暴击 -${rawDmg}!` : `-${rawDmg}`,
-            floatKind: critMult > 1 ? 'crit' : 'dmg'
-          });
-
-          // 7. 处决：op=damage 且消耗破绽 >= 3 层，扣血后 0 < hp < 25% maxHp
-          if (
-            !isComboEffect &&
-            consumedPoxian >= 3 &&
-            enemy.hp > 0 &&
-            enemy.hp < enemy.maxHp * 0.25
-          ) {
-            enemy.hp = 0;
             events.push({
-              type: 'execute',
+              type: 'damage',
               slotIndex,
-              text: `破势处决！${enemy.name}生命低于 25%，当场伏诛！`,
+              targetIndex: ti,
+              text: `${multi(b) ? `→${enemy.name} ` : ''}造成 ${rawDmg} 伤害${shieldAbs > 0 ? `（护体抵消 ${shieldAbs}）` : ''}${tagStr}`,
               floatTarget: 'enemy',
-              floatText: '处决！',
-              floatKind: 'crit'
+              floatText: critMult > 1 ? `暴击 -${rawDmg}!` : `-${rawDmg}`,
+              floatKind: critMult > 1 ? 'crit' : 'dmg'
             });
-          }
 
-          // 每段命中连击 +1（绝学不加连击）
-          if (!isComboEffect) {
-            player.combo += 1;
+            // 7. 处决：op=damage 且消耗破绽 >= 3 层，扣血后 0 < hp < 25% maxHp
+            if (!isComboEffect && consumedPoxian >= 3 && enemy.hp > 0 && enemy.hp < enemy.maxHp * 0.25) {
+              enemy.hp = 0;
+              events.push({
+                type: 'execute',
+                slotIndex,
+                targetIndex: ti,
+                text: `破势处决！${enemy.name}生命低于 25%，当场伏诛！`,
+                floatTarget: 'enemy',
+                floatText: '处决！',
+                floatKind: 'crit'
+              });
+            }
           }
+          // 每段命中连击 +1（横扫多人也只 +1；绝学不加连击）
+          if (!isComboEffect) player.combo += 1;
         }
         break;
       }
 
       case 'true_damage': {
-        enemy.hp = Math.max(0, enemy.hp - eff.value);
-        totalDamageDealt += eff.value;
-        events.push({
-          type: 'true_damage',
-          slotIndex,
-          text: `造成 ${eff.value} 点真实伤害（无视护体）`,
-          floatTarget: 'enemy',
-          floatText: `真伤 -${eff.value}`,
-          floatKind: 'crit'
-        });
+        const targets = eff.target === 'all' ? aliveIdx(b) : [fi];
+        for (const ti of targets) {
+          const enemy = b.enemies[ti];
+          enemy.hp = Math.max(0, enemy.hp - eff.value);
+          totalDamageDealt += eff.value;
+          events.push({
+            type: 'true_damage',
+            slotIndex,
+            targetIndex: ti,
+            text: `${multi(b) ? `→${enemy.name} ` : ''}造成 ${eff.value} 点真实伤害（无视护体）`,
+            floatTarget: 'enemy',
+            floatText: `真伤 -${eff.value}`,
+            floatKind: 'crit'
+          });
+        }
         break;
       }
 
@@ -544,18 +635,20 @@ function resolveEffects(
       }
 
       case 'status': {
+        const enemy = b.enemies[fi];
         if (eff.status === 'poxian') {
           enemy.poxian += eff.value;
           events.push({
             type: 'status',
             slotIndex,
-            text: `施加 ${eff.value} 层破绽（当前 ${enemy.poxian} 层）`,
+            targetIndex: fi,
+            text: `${multi(b) ? `${enemy.name} ` : ''}施加 ${eff.value} 层破绽（当前 ${enemy.poxian} 层）`,
             floatTarget: 'enemy',
             floatText: `+${eff.value} 破绽`,
             floatKind: 'status'
           });
         } else if (eff.status === 'dianxue') {
-          applyDianxue(enemy, eff.value, rng, events);
+          applyDianxue(enemy, fi, eff.value, rng, events);
         }
         break;
       }
@@ -591,6 +684,24 @@ function resolveEffects(
   return totalDamageDealt;
 }
 
+function enterEnemyPhase(b: BattleState) {
+  b.phase = 'enemy_action';
+  b.activeSlotIndex = null;
+  b.enemyCursor = Math.max(0, frontIndex(b));
+}
+
+function victory(b: BattleState, events: BattleEvent[]) {
+  b.phase = 'victory';
+  const names = b.enemies.map((e) => e.name).join('、');
+  events.push({
+    type: 'victory',
+    text: `击败了 ${names}！`,
+    floatTarget: 'banner',
+    floatText: '胜 利',
+    floatKind: 'combo'
+  });
+}
+
 export function stepBattle(
   state: BattleState,
   rngState: number,
@@ -607,6 +718,7 @@ export function stepBattle(
   if (b.phase === 'turn_start') {
     b.turn += 1;
     b.activeSlotIndex = null;
+    b.enemyCursor = 0;
 
     if (b.turn > 20) {
       b.phase = 'defeat';
@@ -642,7 +754,7 @@ export function stepBattle(
     const firstSlot = nextNonEmptySlot(b.slots, 0);
     if (firstSlot === -1) {
       b.slotCursor = b.slots.length;
-      b.phase = 'enemy_action';
+      enterEnemyPhase(b);
     } else {
       b.slotCursor = firstSlot;
       b.phase = 'player_action';
@@ -655,12 +767,8 @@ export function stepBattle(
     const inst = b.slots[slotIdx];
     if (!inst) {
       const nxt = nextNonEmptySlot(b.slots, slotIdx + 1);
-      if (nxt === -1) {
-        b.phase = 'enemy_action';
-        b.activeSlotIndex = null;
-      } else {
-        b.slotCursor = nxt;
-      }
+      if (nxt === -1) enterEnemyPhase(b);
+      else b.slotCursor = nxt;
       return { nextState: b, nextRngState: rng.getState(), events };
     }
 
@@ -679,13 +787,9 @@ export function stepBattle(
         floatText: '断招！',
         floatKind: 'warn'
       });
-
       const nxt = nextNonEmptySlot(b.slots, slotIdx + 1);
-      if (nxt === -1) {
-        b.phase = 'enemy_action';
-      } else {
-        b.slotCursor = nxt;
-      }
+      if (nxt === -1) enterEnemyPhase(b);
+      else b.slotCursor = nxt;
       return { nextState: b, nextRngState: rng.getState(), events };
     }
 
@@ -703,21 +807,20 @@ export function stepBattle(
     const masteryExtra = getMasteryExtra(inst.level);
     const masteryMult = getMasteryMult(inst.level);
 
-    // 凝神检查（带 damage 效果的招式消耗）
     const hasDamage = manual.effects.some((e) => e.op === 'damage');
     const usedFocus = hasDamage && b.player.focus;
-    if (usedFocus) {
-      b.player.focus = false;
-    }
+    if (usedFocus) b.player.focus = false;
 
-    // 重击消耗点穴
+    // 重击消耗「最前方敌人」身上的点穴
     let guaranteedCritMult: number | null = null;
-    if (manual.heavy && b.enemy.dianxueLayers.length > 0) {
-      const tier = b.enemy.dianxueLayers.shift()!;
+    const fi0 = frontIndex(b);
+    if (manual.heavy && fi0 !== -1 && b.enemies[fi0].dianxueLayers.length > 0) {
+      const tier = b.enemies[fi0].dianxueLayers.shift()!;
       guaranteedCritMult = tier === 1 ? 2 : 1.5;
       events.push({
         type: 'dianxue_crit',
         slotIndex: slotIdx,
+        targetIndex: fi0,
         text: `${manual.name}重击借点穴之力，必定暴击（×${guaranteedCritMult}）！`
       });
     }
@@ -733,10 +836,7 @@ export function stepBattle(
           | undefined;
         const critBonus = firstDmg?.crit_bonus ?? 0;
         const critPerCombo = firstDmg?.crit_per_combo ?? 0;
-        const totalCritRate = Math.min(
-          1,
-          Math.max(0, b.player.critRate + critBonus + critPerCombo * preCombo)
-        );
+        const totalCritRate = Math.min(1, Math.max(0, b.player.critRate + critBonus + critPerCombo * preCombo));
         manualCritMult = rng.chance(totalCritRate) ? 2 : 1;
       }
     }
@@ -748,114 +848,53 @@ export function stepBattle(
     });
 
     const manualDmg = resolveEffects(manual.effects, {
-      b,
-      rng,
-      events,
-      isOpener,
-      preCombo,
-      masteryExtra,
-      masteryMult,
-      usedFocus,
-      linkMult,
-      manualCritMult,
+      b, rng, events, isOpener, preCombo, masteryExtra, masteryMult, usedFocus, linkMult, manualCritMult,
       isComboEffect: false,
       slotIndex: slotIdx
     });
 
     b.player.lastSkillDamage = manualDmg;
-
-    // 收招自身效果结束后连击清零，再检测绝学
-    if (manual.phase === 'finisher') {
-      b.player.combo = 0;
-    }
-
-    // 写入连续成功出招序列
+    if (manual.phase === 'finisher') b.player.combo = 0;
     b.player.seqIds.push(manual.id);
+    markDowns(b, events, slotIdx);
 
-    // 若敌人已阵亡，立即胜利
-    if (b.enemy.hp <= 0) {
-      b.phase = 'victory';
-      events.push({
-        type: 'victory',
-        text: `击败了 ${b.enemy.name}！`,
-        floatTarget: 'banner',
-        floatText: '胜 利',
-        floatKind: 'combo'
-      });
-      return { nextState: b, nextRngState: rng.getState(), events };
-    }
-
-    // 检测 A. 顺序绝学（每回合最多一次）
+    // A. 顺序绝学（每回合最多一次）。
+    // 改动：即使这一招已经把敌人全部打死，也照样判定、记入「已悟绝学」并播放；
+    // 伤害类效果没有目标时空放（余势），自身效果照常。
     for (const combo of DATA.combos) {
-      if (b.enemy.hp <= 0) break;
       if (combo.type !== 'sequence') continue;
       if (b.player.seqCombosTriggeredThisTurn.includes(combo.id)) continue;
-
       const len = combo.sequence.length;
-      if (b.player.seqIds.length >= len) {
-        const tail = b.player.seqIds.slice(b.player.seqIds.length - len);
-        if (tail.every((val, i) => val === combo.sequence[i])) {
-          b.player.seqCombosTriggeredThisTurn.push(combo.id);
-          if (
-            !knownDiscoveredCombos.includes(combo.id) &&
-            !b.newlyDiscoveredCombos.includes(combo.id)
-          ) {
-            b.newlyDiscoveredCombos.push(combo.id);
-          }
-
-          events.push({
-            type: 'combo_trigger',
-            slotIndex: slotIdx,
-            text: `★ 触发绝学【${combo.name}】！`,
-            floatTarget: 'banner',
-            floatText: `绝学 · ${combo.name}！`,
-            floatKind: 'combo'
-          });
-
-          resolveEffects(combo.effects, {
-            b,
-            rng,
-            events,
-            isOpener: false,
-            preCombo: b.player.combo,
-            masteryExtra: 0,
-            masteryMult: 1,
-            usedFocus: false,
-            linkMult: 1,
-            manualCritMult: 1,
-            isComboEffect: true,
-            slotIndex: slotIdx
-          });
-        }
+      if (b.player.seqIds.length < len) continue;
+      const tail = b.player.seqIds.slice(b.player.seqIds.length - len);
+      if (!tail.every((val, i) => val === combo.sequence[i])) continue;
+      b.player.seqCombosTriggeredThisTurn.push(combo.id);
+      if (!knownDiscoveredCombos.includes(combo.id) && !b.newlyDiscoveredCombos.includes(combo.id)) {
+        b.newlyDiscoveredCombos.push(combo.id);
       }
-    }
-
-    if (b.enemy.hp <= 0) {
-      b.phase = 'victory';
+      const noTarget = frontIndex(b) === -1;
       events.push({
-        type: 'victory',
-        text: `击败了 ${b.enemy.name}！`,
+        type: 'combo_trigger',
+        slotIndex: slotIdx,
+        text: `★ 触发绝学【${combo.name}】！${noTarget ? '（敌已尽倒，余势收功）' : ''}`,
         floatTarget: 'banner',
-        floatText: '胜 利',
+        floatText: `绝学 · ${combo.name}！`,
         floatKind: 'combo'
       });
-      return { nextState: b, nextRngState: rng.getState(), events };
+      resolveEffects(combo.effects, {
+        b, rng, events, isOpener: false, preCombo: b.player.combo, masteryExtra: 0, masteryMult: 1,
+        usedFocus: false, linkMult: 1, manualCritMult: 1, isComboEffect: true, slotIndex: slotIdx
+      });
+      markDowns(b, events, slotIdx);
     }
 
-    // 检测 B. 蓄势绝学（先判定是否已满且打出 release，否则累计配额）
+    // B. 蓄势绝学。场上已无敌人时不释放（气槽保留到下一波），只照常累计配额。
     for (const combo of DATA.combos) {
-      if (b.enemy.hp <= 0) break;
       if (combo.type !== 'meter') continue;
       const prog = b.meterProgress[combo.id];
-      const isFull = Object.entries(combo.quotas).every(
-        ([id, req]) => (prog[id] ?? 0) >= req
-      );
-
-      if (isFull && manual.id === combo.release) {
-        if (
-          !knownDiscoveredCombos.includes(combo.id) &&
-          !b.newlyDiscoveredCombos.includes(combo.id)
-        ) {
+      const isFull = Object.entries(combo.quotas).every(([id, req]) => (prog[id] ?? 0) >= req);
+      if (isFull && manual.id === combo.release && frontIndex(b) !== -1) {
+        if (!knownDiscoveredCombos.includes(combo.id) && !b.newlyDiscoveredCombos.includes(combo.id)) {
           b.newlyDiscoveredCombos.push(combo.id);
         }
         events.push({
@@ -866,26 +905,12 @@ export function stepBattle(
           floatText: `绝学 · ${combo.name}！`,
           floatKind: 'combo'
         });
-
         resolveEffects(combo.effects, {
-          b,
-          rng,
-          events,
-          isOpener: false,
-          preCombo: b.player.combo,
-          masteryExtra: 0,
-          masteryMult: 1,
-          usedFocus: false,
-          linkMult: 1,
-          manualCritMult: 1,
-          isComboEffect: true,
-          slotIndex: slotIdx
+          b, rng, events, isOpener: false, preCombo: b.player.combo, masteryExtra: 0, masteryMult: 1,
+          usedFocus: false, linkMult: 1, manualCritMult: 1, isComboEffect: true, slotIndex: slotIdx
         });
-
-        // 清槽并可再次累计
-        for (const key of Object.keys(combo.quotas)) {
-          prog[key] = 0;
-        }
+        for (const key of Object.keys(combo.quotas)) prog[key] = 0;
+        markDowns(b, events, slotIdx);
       } else if (!isFull && combo.quotas[manual.id] !== undefined) {
         if ((prog[manual.id] ?? 0) < combo.quotas[manual.id]) {
           prog[manual.id] = (prog[manual.id] ?? 0) + 1;
@@ -893,48 +918,58 @@ export function stepBattle(
       }
     }
 
-    if (b.enemy.hp <= 0) {
-      b.phase = 'victory';
-      events.push({
-        type: 'victory',
-        text: `击败了 ${b.enemy.name}！`,
-        floatTarget: 'banner',
-        floatText: '胜 利',
-        floatKind: 'combo'
-      });
+    if (frontIndex(b) === -1) {
+      victory(b, events);
       return { nextState: b, nextRngState: rng.getState(), events };
     }
+    checkPhases(b, events);
 
     const nxt = nextNonEmptySlot(b.slots, slotIdx + 1);
-    if (nxt === -1) {
-      b.phase = 'enemy_action';
-    } else {
-      b.slotCursor = nxt;
-    }
+    if (nxt === -1) enterEnemyPhase(b);
+    else b.slotCursor = nxt;
     return { nextState: b, nextRngState: rng.getState(), events };
   }
 
-  // enemy_action
+  // enemy_action：每一步只结算一名敌人（按站位从前到后）
   b.activeSlotIndex = null;
-  b.enemy.shield = 0; // 先清敌人护体
+  let ai = b.enemyCursor;
+  while (ai < b.enemies.length && b.enemies[ai].hp <= 0) ai++;
+  if (ai >= b.enemies.length) {
+    b.phase = 'turn_start';
+    b.enemyCursor = 0;
+    return { nextState: b, nextRngState: rng.getState(), events };
+  }
+  const enemy = b.enemies[ai];
+  enemy.shield = 0; // 先清该敌人的护体
 
-  const intent = b.enemy.intents[b.enemy.intentIndex];
-  b.enemy.intentIndex = (b.enemy.intentIndex + 1) % b.enemy.intents.length;
+  const intent = enemy.intents[enemy.intentIndex];
+  enemy.intentIndex = (enemy.intentIndex + 1) % enemy.intents.length;
 
   let dianxueTier: 0 | 1 | 2 = 0;
-  if (b.enemy.dianxueLayers.length > 0) {
-    dianxueTier = b.enemy.dianxueLayers.shift()!;
-  }
+  if (enemy.dianxueLayers.length > 0) dianxueTier = enemy.dianxueLayers.shift()!;
+
+  const advance = () => {
+    let n = ai + 1;
+    while (n < b.enemies.length && b.enemies[n].hp <= 0) n++;
+    if (n >= b.enemies.length) {
+      b.phase = 'turn_start';
+      b.enemyCursor = 0;
+    } else {
+      b.enemyCursor = n;
+    }
+  };
 
   if (dianxueTier === 1) {
     events.push({
       type: 'enemy_skip',
-      text: `${b.enemy.name}穴道受制，跳过本次行动！`,
+      actorIndex: ai,
+      targetIndex: ai,
+      text: `${enemy.name}穴道受制，跳过本次行动！`,
       floatTarget: 'enemy',
       floatText: '点穴跳过',
       floatKind: 'status'
     });
-    b.phase = 'turn_start';
+    advance();
     return { nextState: b, nextRngState: rng.getState(), events };
   }
 
@@ -943,13 +978,13 @@ export function stepBattle(
 
   switch (intent.type) {
     case 'attack': {
-      const base = intent.value + b.enemy.alertBoost;
+      const base = intent.value + enemy.alertBoost;
       let mult = 1;
       let chargeNote = '';
-      if (b.enemy.chargeMult > 0) {
-        mult = weak ? Math.min(b.enemy.chargeMult, 1.5) : b.enemy.chargeMult;
+      if (enemy.chargeMult > 0) {
+        mult = weak ? Math.min(enemy.chargeMult, 1.5) : enemy.chargeMult;
         chargeNote = `·蓄力×${mult}`;
-        b.enemy.chargeMult = 0;
+        enemy.chargeMult = 0;
       } else if (weak) {
         mult = 0.5;
       }
@@ -960,46 +995,49 @@ export function stepBattle(
       b.player.hp = Math.max(0, b.player.hp - hpDmg);
       events.push({
         type: 'enemy_action',
-        text: `${b.enemy.name}攻击造成 ${dmg} 伤害${chargeNote}${weakNote}${shieldAbs > 0 ? `（护体抵消 ${shieldAbs}）` : ''}`,
+        actorIndex: ai,
+        text: `${enemy.name}攻击造成 ${dmg} 伤害${chargeNote}${weakNote}${shieldAbs > 0 ? `（护体抵消 ${shieldAbs}）` : ''}`,
         floatTarget: 'player',
         floatText: `-${dmg}`,
         floatKind: 'dmg'
       });
       break;
     }
-
     case 'defend': {
       const gain = weak ? Math.round(intent.value * 0.5) : intent.value;
-      b.enemy.shield += gain;
+      enemy.shield += gain;
       events.push({
         type: 'enemy_action',
-        text: `${b.enemy.name}运功防御，获得 ${gain} 点护体${weakNote}`,
+        actorIndex: ai,
+        targetIndex: ai,
+        text: `${enemy.name}运功防御，获得 ${gain} 点护体${weakNote}`,
         floatTarget: 'enemy',
         floatText: `+${gain} 护体`,
         floatKind: 'shield'
       });
       break;
     }
-
     case 'charge': {
-      b.enemy.chargeMult = weak ? 1.5 : 2;
+      enemy.chargeMult = weak ? 1.5 : 2;
       events.push({
         type: 'enemy_action',
-        text: `${b.enemy.name}蓄力凝势（下次攻击 ×${b.enemy.chargeMult}）${weakNote}`,
+        actorIndex: ai,
+        targetIndex: ai,
+        text: `${enemy.name}蓄力凝势（下次攻击 ×${enemy.chargeMult}）${weakNote}`,
         floatTarget: 'enemy',
-        floatText: `蓄力×${b.enemy.chargeMult}`,
+        floatText: `蓄力×${enemy.chargeMult}`,
         floatKind: 'warn'
       });
       break;
     }
-
     case 'drain': {
       const loss = weak ? Math.round(intent.value * 0.5) : intent.value;
       const actual = Math.min(b.player.qi, loss);
       b.player.qi = Math.max(0, b.player.qi - loss);
       events.push({
         type: 'enemy_action',
-        text: `${b.enemy.name}施展散功，主角内力 -${actual}${weakNote}`,
+        actorIndex: ai,
+        text: `${enemy.name}施展散功，主角内力 -${actual}${weakNote}`,
         floatTarget: 'player',
         floatText: `-${actual} 内力`,
         floatKind: 'warn'
@@ -1013,16 +1051,229 @@ export function stepBattle(
     b.defeatReason = '气血归零，力战不敌';
     events.push({
       type: 'defeat',
-      text: `气血耗尽，败于 ${b.enemy.name} 之手……`,
+      text: `气血耗尽，败于 ${enemy.name} 之手……`,
       floatTarget: 'banner',
       floatText: '战 败',
       floatKind: 'warn'
     });
   } else {
-    b.phase = 'turn_start';
+    advance();
   }
-
   return { nextState: b, nextRngState: rng.getState(), events };
+}
+
+/** 战斗外快速结算到底（跳过 / 模拟用） */
+export function runToEnd(
+  b: BattleState,
+  rngState: number,
+  known: string[]
+): { battle: BattleState; rngState: number; discovered: string[]; events: BattleEvent[] } {
+  let cur = b;
+  let rs = rngState;
+  let disc = [...known];
+  const all: BattleEvent[] = [];
+  for (let g = 0; g < 2000 && cur.phase !== 'victory' && cur.phase !== 'defeat'; g++) {
+    const r = stepBattle(cur, rs, disc);
+    cur = r.nextState;
+    rs = r.nextRngState;
+    disc = Array.from(new Set([...disc, ...cur.newlyDiscoveredCombos]));
+    all.push(...r.events);
+  }
+  return { battle: cur, rngState: rs, discovered: disc, events: all };
+}
+
+// ======================= 副本进度（纯函数，UI 与模拟共用） =======================
+
+export function getStageDef(nodeIndex: number): StageDef | null {
+  const node = DATA.chapter.nodes[nodeIndex];
+  return node?.kind === 'stage' && node.stage ? DATA.stages[node.stage] : null;
+}
+
+export function stageWaves(stage: StageDef) {
+  return stage.events.filter((e): e is Extract<StageEventDef, { type: 'wave' }> => e.type === 'wave');
+}
+
+/** 进入当前节点的副本 */
+export function startStage(run: RunState): RunState {
+  return {
+    ...run,
+    screen: 'stage',
+    stage: { node: run.nodeIndex, wave: 0, qi: START_QI, meter: freshMeter(), taken: [], eliteLoot: 0 }
+  };
+}
+
+/** 拾取路上的道具（丹药回血 / 银两） */
+export function collectPickup(run: RunState, eventIdx: number): { run: RunState; text: string } {
+  const stage = getStageDef(run.nodeIndex);
+  const ev = stage?.events[eventIdx];
+  if (!run.stage || !ev || ev.type !== 'pickup' || run.stage.taken.includes(eventIdx)) return { run, text: '' };
+  const taken = [...run.stage.taken, eventIdx];
+  if (ev.kind === 'pill') {
+    const hp = Math.min(run.maxHp, run.hp + ev.value);
+    return { run: { ...run, hp, stage: { ...run.stage, taken } }, text: `拾得金创丹 +${hp - run.hp} 生命` };
+  }
+  return { run: { ...run, gold: run.gold + ev.value, stage: { ...run.stage, taken } }, text: `拾得碎银 +${ev.value} 银两` };
+}
+
+/** 当前要打的这一波 */
+export function createWaveBattle(run: RunState): BattleState {
+  const stage = getStageDef(run.nodeIndex);
+  if (!stage || !run.stage) throw new Error('not in a stage');
+  const wave = stageWaves(stage)[run.stage.wave];
+  if (!wave) throw new Error('no wave left');
+  return createEncounter(run, wave.enemies, { qi: run.stage.qi, meter: run.stage.meter, waveKind: wave.kind });
+}
+
+export interface WaveOutcome {
+  run: RunState;
+  goldGain: number;
+  /** 'stage' = 留在副本继续前进；'draft' = 副本结束，进入三选一；'victory' = 章节通关 */
+  next: 'stage' | 'draft' | 'victory';
+  slotGain: number;
+  /** 本波获得的「战后研习」次数（精英 = 1，副本结束时兑现） */
+  lootGain: number;
+}
+
+/**
+ * 一波胜利后的结算（套路在副本内锁定，全程不改）：
+ * - HP 原样带走；内力 +WAVE_QI_REGEN 带到下一波；蓄势槽带走；其余状态（护体/连击/凝神/敌方状态）清空。
+ * - 小怪：+银两。精英：+银两，并记一次「战后研习」，副本结束后兑现。
+ * - 关底：+银两、招式槽 +1，然后依次进行三选一（关底 1 次 + 精英各 1 次）；最后一关直接通关。
+ */
+export function resolveWaveVictory(
+  run: RunState,
+  battle: BattleState,
+  rngState: number,
+  discovered: string[]
+): WaveOutcome {
+  if (!run.stage) throw new Error('not in a stage');
+  const stage = getStageDef(run.nodeIndex)!;
+  const waves = stageWaves(stage);
+  const kind = battle.waveKind;
+  const isStageEnd = run.stage.wave + 1 >= waves.length;
+  const rewardGold =
+    kind === 'minion' ? DATA.chapter.rewards.minion.gold : kind === 'elite' ? DATA.chapter.rewards.elite.gold : DATA.chapter.rewards.boss.gold;
+  const lootGain = kind === 'elite' ? 1 : 0;
+  let r: RunState = {
+    ...run,
+    rngState,
+    discoveredCombos: discovered,
+    hp: Math.max(1, battle.player.hp),
+    gold: run.gold + rewardGold,
+    wins: kind === 'minion' ? run.wins : run.wins + 1,
+    enemyAlert: false,
+    stage: {
+      ...run.stage,
+      wave: run.stage.wave + 1,
+      qi: Math.min(run.maxQi, battle.player.qi + WAVE_QI_REGEN),
+      meter: Object.fromEntries(Object.entries(battle.meterProgress).map(([k, v]) => [k, { ...v }])),
+      eliteLoot: run.stage.eliteLoot + lootGain
+    }
+  };
+  if (!isStageEnd) return { run: r, goldGain: rewardGold, next: 'stage', slotGain: 0, lootGain };
+
+  // —— 副本结束 ——
+  const eliteLoot = r.stage!.eliteLoot;
+  const completed = [...r.completedNodes];
+  completed[r.nodeIndex] = true;
+  r = { ...r, completedNodes: completed, stage: null };
+  if (r.nodeIndex >= DATA.chapter.nodes.length - 1) {
+    return { run: { ...r, screen: 'victory' }, goldGain: rewardGold, next: 'victory', slotGain: 0, lootGain };
+  }
+  let slotGain = 0;
+  if (kind === 'boss') {
+    const newCount = Math.min(MAX_SLOTS_SIZE, r.slotsCount + DATA.chapter.rewards.boss.slot);
+    slotGain = newCount - r.slotsCount;
+    const slots = [...r.slots];
+    while (slots.length < newCount) slots.push(null);
+    r = { ...r, slotsCount: newCount, slots };
+  }
+  const queue: Array<'elite' | 'boss'> = [kind === 'boss' ? 'boss' : 'elite', ...Array(eliteLoot).fill('elite')];
+  return { run: openDraft({ ...r, draftQueue: queue }), goldGain: rewardGold, next: 'draft', slotGain, lootGain };
+}
+
+/** 从 draftQueue 取下一次三选一；队列空则回地图前往下一站 */
+function openDraft(run: RunState): RunState {
+  const [kind, ...rest] = run.draftQueue;
+  if (!kind) return { ...run, nodeIndex: run.nodeIndex + 1, screen: 'map' };
+  const reward = DATA.chapter.rewards[kind];
+  const { cards, nextRngState } = rollDraftCards(reward.rarity_bonus, run.lockedCardId, run.rngState);
+  return {
+    ...run,
+    rngState: nextRngState,
+    draftCards: cards,
+    draftRerolls: 0,
+    draftRewardKind: kind,
+    draftQueue: rest,
+    screen: 'draft'
+  };
+}
+
+/** 抽卡（选/跳过）之后：还有待领的研习就继续抽，否则回地图 */
+export function afterDraft(run: RunState): RunState {
+  return openDraft(run);
+}
+
+/** 选一张秘籍：入藏经阁，自动放进第一个空槽 */
+export function pickDraftCard(run: RunState, cardId: string): RunState {
+  if (run.library.length >= MAX_LIBRARY_SIZE) return run;
+  const newInst: ManualInstance = { uid: `m_${run.nextUid}`, id: cardId, level: 1 };
+  const nextSlots = [...run.slots];
+  const emptyIdx = nextSlots.findIndex((s) => s === null);
+  if (emptyIdx !== -1) nextSlots[emptyIdx] = newInst.uid;
+  return afterDraft({
+    ...run,
+    library: [...run.library, newInst],
+    slots: nextSlots,
+    nextUid: run.nextUid + 1,
+    lockedCardId: run.lockedCardId === cardId ? null : run.lockedCardId
+  });
+}
+
+// ======================= 套路编排（拖拽插入） =======================
+
+/** 槽内移动：从 from 拿出，插到 to（其余顺移），空槽随之移动 */
+export function moveSlot(slots: Array<string | null>, from: number, to: number): Array<string | null> {
+  if (from === to || from < 0 || to < 0 || from >= slots.length || to >= slots.length) return slots;
+  const next = [...slots];
+  const [item] = next.splice(from, 1);
+  next.splice(to, 0, item);
+  return next;
+}
+
+/**
+ * 把一本秘籍插入到 to：
+ * - 已在槽里 → 等同 moveSlot；
+ * - 目标为空槽 → 直接放入；
+ * - 目标有秘籍 → 插入并把后面的往后挤，吃掉 to 之后最近的一个空槽；后面没有空槽则吃掉前面最近的空槽；
+ *   全满时最后一格被挤下（回到藏经阁）。
+ */
+export function insertIntoSlots(slots: Array<string | null>, uid: string, to: number): Array<string | null> {
+  const cur = slots.indexOf(uid);
+  if (cur !== -1) return moveSlot(slots, cur, to);
+  if (to < 0 || to >= slots.length) return slots;
+  const next = [...slots];
+  if (next[to] === null) {
+    next[to] = uid;
+    return next;
+  }
+  let gap = -1;
+  for (let i = to + 1; i < next.length; i++) if (next[i] === null) { gap = i; break; }
+  if (gap !== -1) {
+    next.splice(gap, 1);
+    next.splice(to, 0, uid);
+    return next;
+  }
+  for (let i = to - 1; i >= 0; i--) if (next[i] === null) { gap = i; break; }
+  if (gap !== -1) {
+    // 前面有空槽：前段左移一格，插在原占位者之前
+    next.splice(gap, 1);
+    next.splice(to - 1, 0, uid);
+    return next;
+  }
+  next.splice(to, 0, uid);
+  next.pop();
+  return next;
 }
 
 export function formatIntent(

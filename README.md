@@ -2,6 +2,8 @@
 
 浏览器里直接玩的单文件静态 demo。横版 1280×720，调试入口 `#debug`。
 
+v0.3 副本卷轴推进（战前排套路，进副本后锁定）。
+
 ## 在线游玩
 
 打开 [https://melocjy1204.github.io/wuxia-demo/](https://melocjy1204.github.io/wuxia-demo/)。

@@ -6,22 +6,32 @@ import {
   MAX_LIBRARY_SIZE,
   MAX_SLOTS_SIZE,
   SKIP_BONUS,
-  createBattleState,
+  afterDraft,
   createInitialRun,
   describeComboDisplay,
   forgetManual,
   formatIntent,
   fuseManuals,
   getRerollCost,
+  getStageDef,
   getVisibleRumors,
+  insertIntoSlots,
+  moveSlot,
+  pickDraftCard,
   previewSequenceCombos,
+  stageWaves,
+  startStage,
+  createWaveBattle,
+  runToEnd,
+  resolveWaveVictory,
+  type WaveOutcome,
   rerollDraftCards,
   rollDraftCards
 } from './engine';
 import { generateRandomSeedString } from './rng';
-import type { BattleState, ManualInstance, RunState } from './types';
+import type { ManualInstance, RunState, StageDef } from './types';
 import { InkTransition, Stage } from './Stage';
-import { BattleScreen, type BattleEndResult } from './Battle';
+import { DungeonScreen } from './Dungeon';
 import { ENEMY_LOOK, Figure } from './Figures';
 
 const REDUCED =
@@ -33,14 +43,10 @@ const REVEAL_MS = REDUCED ? 120 : 380;
 
 // 地图节点坐标（舞台坐标，地图画布 1280×430）
 const NODE_POS: Array<[number, number]> = [
-  [110, 320],
-  [255, 215],
-  [415, 290],
-  [560, 160],
-  [720, 255],
-  [870, 140],
-  [1020, 240],
-  [1160, 130]
+  [150, 300],
+  [470, 180],
+  [800, 280],
+  [1110, 150]
 ];
 function buildPath(upTo: number) {
   let d = `M ${NODE_POS[0][0]} ${NODE_POS[0][1]}`;
@@ -57,6 +63,8 @@ const FULL_PATH = buildPath(NODE_POS.length - 1);
 export default function App() {
   const [seedInput, setSeedInput] = useState<string>(() => generateRandomSeedString());
   const [run, setRun] = useState<RunState | null>(null);
+  const runDbgRef = useRef<RunState | null>(null);
+  runDbgRef.current = run;
 
   // 编排页
   const [fusePickUid, setFusePickUid] = useState<string | null>(null);
@@ -66,9 +74,6 @@ export default function App() {
   const [dragOverSlot, setDragOverSlot] = useState<number | null>(null);
   const [restNotice, setRestNotice] = useState<string | null>(null);
 
-  // 战斗
-  const [battle, setBattle] = useState<BattleState | null>(null);
-  const [battleKey, setBattleKey] = useState(0);
 
   // 转场与阶段表演
   const [ink, setInk] = useState<'idle' | 'cover' | 'reveal'>('idle');
@@ -92,6 +97,22 @@ export default function App() {
       },
       gotoVictory() {
         setRun((r) => (r ? { ...r, screen: 'victory' } : r));
+      },
+      getRun() {
+        return runDbgRef.current;
+      },
+      /** 测试用：无动画结算当前副本剩余波次（败北则停在原地）。 */
+      clearStage() {
+        setRun((r) => {
+          if (!r) return r;
+          let cur = r.stage ? r : startStage(r);
+          for (let g = 0; g < 10 && cur.screen === 'stage' && cur.stage; g++) {
+            const res = runToEnd(createWaveBattle(cur), cur.rngState, cur.discoveredCombos);
+            if (res.battle.phase !== 'victory') return r;
+            cur = resolveWaveVictory(cur, res.battle, res.rngState, res.discovered).run;
+          }
+          return cur;
+        });
       }
     };
   }, []);
@@ -155,50 +176,16 @@ export default function App() {
     });
   }
 
-  function handleStartBattle() {
+  /** 进入副本：套路自此锁定，直到关底 */
+  function handleEnterStage() {
     if (!run) return;
-    navigate(() => {
-      const initialBattle = createBattleState(run, run.nodeIndex);
-      setBattle(initialBattle);
-      setBattleKey((x) => x + 1);
-      // 本场战斗开始后清除敌军警觉标记（已注入 initialBattle.enemy.alertBoost）
-      setRun({ ...run, enemyAlert: false, screen: 'battle' });
-    });
+    navigate(() => setRun((r) => (r ? startStage(r) : r)));
   }
 
-  function handleBattleWin(res: BattleEndResult) {
-    if (!run) return;
-    const fin = res.battle;
-    if (fin.phase !== 'victory') return;
+  function handleStageEnd(out: WaveOutcome) {
     navigate(() => {
-      const node = DATA.chapter.nodes[run.nodeIndex];
-      const reward = DATA.chapter.rewards[fin.rewardKind];
-      const completed = [...run.completedNodes];
-      completed[run.nodeIndex] = true;
-      const newSlotsCount =
-        fin.rewardKind === 'boss'
-          ? Math.min(MAX_SLOTS_SIZE, run.slotsCount + DATA.chapter.rewards.boss.slot)
-          : run.slotsCount;
-      const newSlots = [...run.slots];
-      while (newSlots.length < newSlotsCount) newSlots.push(null);
-      const { cards, nextRngState } = rollDraftCards(reward.rarity_bonus, run.lockedCardId, res.rngState);
-      setRun({
-        ...run,
-        rngState: nextRngState,
-        discoveredCombos: res.discovered,
-        hp: Math.max(1, fin.player.hp),
-        gold: run.gold + reward.gold,
-        wins: run.wins + 1,
-        slotsCount: newSlotsCount,
-        slots: newSlots,
-        completedNodes: completed,
-        draftCards: cards,
-        draftRerolls: 0,
-        draftRewardKind: fin.rewardKind,
-        lastVictoryNodeKind: node.kind,
-        screen: 'draft'
-      });
-      setBattle(null);
+      markerFromRef.current = out.run.nodeIndex;
+      setRun(out.run);
     });
   }
 
@@ -206,29 +193,19 @@ export default function App() {
     navigate(() => {
       if (run) setSeedInput(run.seed);
       setRun(null);
-      setBattle(null);
       setChapterCard(false);
     });
   }
 
   // ---- 编排 ----
+  /** 拖到槽位 = 插入（其余顺移），不再交换 */
   function equipManualToSlot(uid: string, targetSlot: number) {
     if (!run) return;
-    const nextSlots = [...run.slots];
-    const existingSlot = nextSlots.indexOf(uid);
-    if (existingSlot === targetSlot) return;
-    const displaced = nextSlots[targetSlot];
-    nextSlots[targetSlot] = uid;
-    if (existingSlot !== -1) nextSlots[existingSlot] = displaced;
-    setRun({ ...run, slots: nextSlots });
+    setRun({ ...run, slots: insertIntoSlots(run.slots, uid, targetSlot) });
   }
-  function swapSlots(idxA: number, idxB: number) {
-    if (!run || idxA === idxB) return;
-    const nextSlots = [...run.slots];
-    const tmp = nextSlots[idxA];
-    nextSlots[idxA] = nextSlots[idxB];
-    nextSlots[idxB] = tmp;
-    setRun({ ...run, slots: nextSlots });
+  function moveSlotTo(from: number, to: number) {
+    if (!run || from === to) return;
+    setRun({ ...run, slots: moveSlot(run.slots, from, to) });
   }
   function unequipSlot(idx: number) {
     if (!run) return;
@@ -261,34 +238,15 @@ export default function App() {
   function handlePickDraftCard(cardId: string) {
     if (!run || run.library.length >= MAX_LIBRARY_SIZE) return;
     navigate(() => {
-      const newInst: ManualInstance = { uid: `m_${run.nextUid}`, id: cardId, level: 1 };
-      const nextSlots = [...run.slots];
-      const emptyIdx = nextSlots.findIndex((s) => s === null);
-      if (emptyIdx !== -1) nextSlots[emptyIdx] = newInst.uid;
-      const isBoss = run.lastVictoryNodeKind === 'boss';
       markerFromRef.current = run.nodeIndex;
-      setRun({
-        ...run,
-        library: [...run.library, newInst],
-        slots: nextSlots,
-        nextUid: run.nextUid + 1,
-        lockedCardId: run.lockedCardId === cardId ? null : run.lockedCardId,
-        nodeIndex: isBoss ? run.nodeIndex : run.nodeIndex + 1,
-        screen: isBoss ? 'victory' : 'map'
-      });
+      setRun(pickDraftCard(run, cardId));
     });
   }
   function handleSkipDraft() {
     if (!run) return;
     navigate(() => {
-      const isBoss = run.lastVictoryNodeKind === 'boss';
       markerFromRef.current = run.nodeIndex;
-      setRun({
-        ...run,
-        gold: run.gold + SKIP_BONUS,
-        nodeIndex: isBoss ? run.nodeIndex : run.nodeIndex + 1,
-        screen: isBoss ? 'victory' : 'map'
-      });
+      setRun(afterDraft({ ...run, gold: run.gold + SKIP_BONUS }));
     });
   }
   function handleRerollDraft() {
@@ -355,8 +313,7 @@ export default function App() {
       );
     } else if (run.screen === 'prep') {
       const isRest = currentNode?.kind === 'rest';
-      const nextEnemyKey = currentNode?.enemy;
-      const nextEnemy = nextEnemyKey ? DATA.enemies[nextEnemyKey] : null;
+      const stageDef = getStageDef(run.nodeIndex);
       const alertBonus = run.enemyAlert ? 2 : 0;
       const idCounts: Record<string, number> = {};
       for (const m of run.library) idCounts[m.id] = (idCounts[m.id] ?? 0) + 1;
@@ -479,7 +436,7 @@ export default function App() {
                         setDragOverSlot(null);
                         if (!dragPayload) return;
                         if (dragPayload.from === 'library') equipManualToSlot(dragPayload.uid, idx);
-                        else swapSlots(dragPayload.index, idx);
+                        else moveSlotTo(dragPayload.index, idx);
                         setDragPayload(null);
                       }}
                       className={`slot-row ${inst ? 'filled' : ''} ${dragOverSlot === idx ? 'drag-over' : ''} ${def ? `phase-${def.phase}` : ''}`}
@@ -497,8 +454,8 @@ export default function App() {
                             <div className="slot-desc">{def.desc}</div>
                           </div>
                           <div className="slot-btns">
-                            <button disabled={idx === 0} onClick={() => swapSlots(idx, idx - 1)}>▲</button>
-                            <button disabled={idx === run.slots.length - 1} onClick={() => swapSlots(idx, idx + 1)}>▼</button>
+                            <button disabled={idx === 0} onClick={() => moveSlotTo(idx, idx - 1)}>▲</button>
+                            <button disabled={idx === run.slots.length - 1} onClick={() => moveSlotTo(idx, idx + 1)}>▼</button>
                             <button onClick={() => unequipSlot(idx)}>✕</button>
                           </div>
                         </>
@@ -533,29 +490,13 @@ export default function App() {
 
             {/* 右：对手情报 / 离店 */}
             <div className="col-right">
-              {nextEnemy && nextEnemyKey ? (
-                <div className="panel enemy-intel">
-                  <div className="intel-figure">
-                    <Figure {...ENEMY_LOOK[nextEnemyKey]} facing={-1} scale={0.62} />
-                  </div>
-                  <div className="intel-name">
-                    {ENEMY_EMOJI[nextEnemyKey]} {nextEnemy.name}
-                    {nextEnemy.boss && <span className="mini-tag boss">首领</span>}
-                    {nextEnemy.elite && <span className="mini-tag elite">精英</span>}
-                  </div>
-                  <div className="intel-hp">生命 {nextEnemy.hp}{nextEnemy.boss ? ' · 30% 点穴抵抗' : ''}</div>
-                  <div className="intel-intents">
-                    {nextEnemy.intents.map((it, i) => (
-                      <span key={i} className="intent-chip">{formatIntent(it, alertBonus, 0)}</span>
-                    ))}
-                  </div>
-                  <button className="primary big" onClick={handleStartBattle}>⚔ 开战！</button>
-                </div>
+              {stageDef ? (
+                <StageIntel stage={stageDef} alertBonus={alertBonus} onEnter={handleEnterStage} />
               ) : (
                 <div className="panel enemy-intel">
                   <div className="inn-art">🏮🍵🏮</div>
                   <div className="intel-name">客栈小憩</div>
-                  <div className="intel-hp">下一站：{DATA.enemies[DATA.chapter.nodes[run.nodeIndex + 1]?.enemy ?? 'boss_jindao']?.name}</div>
+                  <div className="intel-hp">下一站：{getStageDef(run.nodeIndex + 1)?.name ?? '—'}</div>
                   <button className="primary big" onClick={handleLeaveRest}>离开客栈（返回地图）</button>
                 </div>
               )}
@@ -573,17 +514,16 @@ export default function App() {
           </div>
         </div>
       );
-    } else if (run.screen === 'battle' && battle) {
+    } else if (run.screen === 'stage' && run.stage) {
       content = (
-        <BattleScreen
-          key={battleKey}
-          initial={battle}
-          rngState={run.rngState}
-          discovered={run.discoveredCombos}
+        <DungeonScreen
+          key={`${run.nodeIndex}`}
+          run={run}
+          setRun={(fn) => setRun((r) => (r ? fn(r) : r))}
           hud={hud}
-          onWin={handleBattleWin}
-          onDefeat={() => handleReturnToTitleKeepSeed()}
-          onShake={() => {}}
+          hudFor={(hp) => <TopHud run={{ ...run, hp }} onRestart={handleReturnToTitleKeepSeed} />}
+          onStageEnd={handleStageEnd}
+          onDefeat={handleReturnToTitleKeepSeed}
         />
       );
     } else if (run.screen === 'draft') {
@@ -596,10 +536,10 @@ export default function App() {
         <div className="screen draft-screen">
           {hud}
           <div className="draft-head">
-            <div className="draft-title">战后研习 · 三选一</div>
+            <div className="draft-title">{run.draftRewardKind === 'boss' ? '关底研习' : '精英战利品'} · 三选一</div>
             <div className="draft-reward">
-              获得 🪙{reward.gold} 银两{run.draftRewardKind === 'boss' ? ' · 招式槽 +1' : ''}
-              {run.draftRewardKind !== 'battle' ? ` · ${run.draftRewardKind === 'elite' ? '精英' : '首领'}奖励（稀有度提升）` : ''}
+              {run.draftRewardKind === 'boss' ? `副本告破 · 获得 🪙${reward.gold} 银两 · 招式槽 +1 · ` : '副本中击败精英所得 · '}
+              稀有度提升{run.draftQueue.length > 0 ? ` · 之后还有 ${run.draftQueue.length} 次研习` : ''}
             </div>
           </div>
           {(run.draftRerolls >= 2 || isLibraryFull) && (
@@ -706,7 +646,7 @@ export default function App() {
 function TopHud({ run, onRestart }: { run: RunState; onRestart: () => void }) {
   return (
     <div className="hud-bar">
-      <div className="hud-chapter">第一章 · {DATA.chapter.name} <small>{Math.min(run.nodeIndex + 1, 8)}/8</small></div>
+      <div className="hud-chapter">第一章 · {DATA.chapter.name} <small>{Math.min(run.nodeIndex + 1, DATA.chapter.nodes.length)}/{DATA.chapter.nodes.length}</small></div>
       <div className="hud-stats">
         <span className="hud-pill hp">❤️ {run.hp}/{run.maxHp}</span>
         <span className="hud-pill">💧 内力上限 {run.maxQi}</span>
@@ -753,7 +693,7 @@ function TitleScreen({
           <button onClick={() => setSeedInput(generateRandomSeedString())}>随机</button>
         </div>
         <button className="primary big" onClick={onStart}>踏入风陵渡（开始）</button>
-        <div className="tp-foot">确定性种子 · 单机一章试玩 · 8 站</div>
+        <div className="tp-foot">确定性种子 · 单机一章试玩 · 3 个副本 + 客栈</div>
       </div>
     </div>
   );
@@ -843,8 +783,12 @@ function MapScreen({
   }, []);
 
   const node = DATA.chapter.nodes[target];
-  const enemy = node?.enemy ? DATA.enemies[node.enemy] : null;
-  const kindLabel = (k: string) => (k === 'rest' ? '客栈' : k === 'elite' ? '精英' : k === 'boss' ? '首领' : '战斗');
+  const stageDef = getStageDef(target);
+  const stageBoss = (sd: StageDef | null) => {
+    if (!sd) return null;
+    const w = stageWaves(sd);
+    return w[w.length - 1];
+  };
 
   return (
     <div className="screen map-screen">
@@ -876,16 +820,17 @@ function MapScreen({
           const [x, y] = NODE_POS[idx];
           const done = run.completedNodes[idx];
           const cur = idx === target;
-          const icon = n.kind === 'rest' ? '🏮' : n.enemy ? ENEMY_EMOJI[n.enemy] : '⚔️';
+          const sb = stageBoss(getStageDef(idx));
+          const icon = n.kind === 'rest' ? '🏮' : sb ? ENEMY_EMOJI[sb.enemies[0]] : '⚔️';
           return (
             <div
               key={idx}
-              className={`map-node ${n.kind} ${done ? 'done' : cur ? 'current' : 'locked'}`}
+              className={`map-node ${n.kind === 'rest' ? 'rest' : 'boss'} ${done ? 'done' : cur ? 'current' : 'locked'}`}
               style={{ left: x, top: y }}
             >
               <div className="mn-icon">{icon}</div>
               <div className="mn-label">
-                {idx + 1}·{n.enemy ? DATA.enemies[n.enemy].name : '客栈'}
+                {idx + 1}·{n.kind === 'stage' ? `副本·${getStageDef(idx)!.name}` : '客栈'}
               </div>
               {done && <div className="mn-done">✔</div>}
             </div>
@@ -897,11 +842,11 @@ function MapScreen({
       </div>
       <div className="map-bottom">
         <div className="panel node-info">
-          <div className="ni-kind">第 {target + 1} 站 · {node ? kindLabel(node.kind) : ''}</div>
-          <div className="ni-name">{enemy ? `${ENEMY_EMOJI[node!.enemy!]} ${enemy.name}` : '🏮 风陵客栈'}</div>
+          <div className="ni-kind">第 {target + 1} 站 · {node?.kind === 'rest' ? '客栈' : '副本'}</div>
+          <div className="ni-name">{stageDef ? `⛰ ${stageDef.name}` : '🏮 风陵客栈'}</div>
           <div className="ni-desc">
-            {enemy
-              ? `生命 ${enemy.hp} · 意图：${enemy.intents.map((it) => formatIntent(it, run.enemyAlert ? 2 : 0, 0)).join(' → ')}`
+            {stageDef
+              ? `${stageDef.sub} · ${stageWaves(stageDef).length} 波 · 关底：${stageBoss(stageDef)!.enemies.map((id) => DATA.enemies[id].name).join('、')}`
               : '回复 40% 生命，可整顿套路。'}
           </div>
           {run.enemyAlert && <div className="ni-alert">⚠️ 敌军警觉：下一场敌人攻击 +2</div>}
@@ -924,6 +869,64 @@ function MapScreen({
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+function intentsBrief(id: string, alertBonus: number) {
+  return DATA.enemies[id].intents.map((it) => formatIntent(it, alertBonus, 0).replace(/（.*?）/, '')).join(' → ');
+}
+
+/** 编排页右栏：副本情报（波次构成、关底首领），用于进副本前定套路 */
+function StageIntel({ stage, alertBonus, onEnter }: { stage: StageDef; alertBonus: number; onEnter: () => void }) {
+  const waves = stageWaves(stage);
+  const boss = waves[waves.length - 1];
+  const pills = stage.events.filter((e) => e.type === 'pickup' && e.kind === 'pill').length;
+  const silver = stage.events.filter((e) => e.type === 'pickup' && e.kind === 'silver').length;
+  return (
+    <div className="panel stage-intel">
+      <div className="si-head">
+        <div className="si-name">副本 · {stage.name}</div>
+        <div className="si-sub">{stage.sub} · {waves.length} 波 · 路上：丹药×{pills} 碎银×{silver}</div>
+      </div>
+      <div className="si-waves">
+        {waves.map((w, i) => (
+          <div key={i} className={`si-wave ${w.kind}`}>
+            <span className="si-idx">{w.kind === 'boss' ? '关底' : w.kind === 'elite' ? '精英' : `第${i + 1}波`}</span>
+            <span className="si-enemies">
+              {w.enemies.map((id, j) => (
+                <span key={j} className="si-enemy" title={intentsBrief(id, alertBonus)}>
+                  {ENEMY_EMOJI[id]} {DATA.enemies[id].name}<small>{DATA.enemies[id].hp}</small>
+                </span>
+              ))}
+            </span>
+          </div>
+        ))}
+      </div>
+      <div className="si-boss">
+        <div className="intel-figure">
+          <Figure {...ENEMY_LOOK[boss.enemies[0]]} facing={-1} scale={0.5} />
+        </div>
+        <div className="si-boss-info">
+          {boss.enemies.map((id) => {
+            const d = DATA.enemies[id];
+            return (
+              <div key={id} className="si-boss-one">
+                <b>{d.name}</b> 生命 {d.hp}{d.boss ? ' · 30% 抵抗点穴' : ''}
+                <div className="si-intents">{intentsBrief(id, alertBonus)}</div>
+                {d.phases?.map((p, k) => (
+                  <div key={k} className="si-phase">
+                    ⚠ {'hpBelow' in p.when ? `半血以下` : '同伴倒下后'}「{p.name}」{p.shield ? `+${p.shield} 护体，` : ''}{p.intents.map((it) => formatIntent(it, alertBonus, 0).replace(/（.*?）/, '')).join(' → ')}
+                  </div>
+                ))}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+      <div className="si-rules">波次间：气血不回（靠丹药）、内力 +2 带走、⚡蓄势槽保留；精英战利品出副本后再研习。</div>
+      <div className="si-lock">🔒 进入后套路锁定，直到关底告破</div>
+      <button className="primary big" onClick={onEnter}>⚔ 进入副本</button>
     </div>
   );
 }

@@ -75,6 +75,9 @@ export const ENEMY_LOOK: Record<string, { robe: string; sash: string; weapon?: '
   guard: { robe: '#475569', sash: '#e2e8f0', weapon: 'staff', hat: 'bun', scale: 1.08 },
   witch: { robe: '#581c87', sash: '#a3e635', hat: 'veil' },
   elite_monk: { robe: '#9a3412', sash: '#fbbf24', weapon: 'staff', hat: 'bald', scale: 1.12 },
-  elite_twin: { robe: '#18181b', sash: '#f4f4f5', weapon: 'sword', hat: 'bun', scale: 1.12 },
-  boss_jindao: { robe: '#7f1d1d', sash: '#fbbf24', weapon: 'blade', hat: 'crown', scale: 1.22 }
+  elite_blade: { robe: '#1e3a5f', sash: '#f59e0b', weapon: 'blade', hat: 'bun', scale: 1.1 },
+  twin_black: { robe: '#18181b', sash: '#f4f4f5', weapon: 'sword', hat: 'bun', scale: 1.12 },
+  twin_white: { robe: '#e5e7eb', sash: '#18181b', weapon: 'sword', hat: 'veil', scale: 1.12 },
+  boss_tiger: { robe: '#78350f', sash: '#dc2626', weapon: 'blade', hat: 'bamboo', scale: 1.45 },
+  boss_jindao: { robe: '#7f1d1d', sash: '#fbbf24', weapon: 'blade', hat: 'crown', scale: 1.6 }
 };
