@@ -1,0 +1,3165 @@
+
+下面是一套完整、无外部依赖的 React + TypeScript 实现（可直接放入任意 Vite React + TS 模板中运行）。所有数值均严格来自 DATA 常量，所有随机均走 mulberry32 确定性种子 RNG，战斗逻辑完全封装在纯函数 stepBattle() 状态机中。
+目录结构
+Text
+src/
+  types.ts      # 全部数据类型与事件定义
+  data.ts       # 原样 DATA 常量
+  rng.ts        # mulberry32 + xmur3 确定性种子 RNG（无 Math.random）
+  engine.ts     # 战斗 step() 状态机、伤害流水线、绝学检测、抽卡/融合/遗忘逻辑
+  styles.css    # 暗墨典籍风格样式与飘字动画（纯 CSS + 系统字体栈）
+  App.tsx       # 6 个完整画面（标题、风陵渡地图、套路编排、自动战斗、局后抽卡、通关）
+  main.tsx      # 入口
+1. src/types.ts
+TypeScript
+export type Phase = 'opener' | 'link' | 'finisher' | 'art';
+export type Style = 'fist' | 'palm' | 'sword' | 'finger' | 'leg' | 'inner';
+export type Rarity = 1 | 2 | 3;
+
+export type WhenCondition =
+  | 'opener'
+  | { combo_gte: number }
+  | { target_has: 'poxian' };
+
+export type EffectDef =
+  | { op: 'damage'; value: number; hits?: number; per_combo?: number; crit_bonus?: number; crit_per_combo?: number; when?: WhenCondition }
+  | { op: 'true_damage'; value: number; when?: WhenCondition }
+  | { op: 'qi'; value: number; when?: WhenCondition }
+  | { op: 'qi_per_combo'; value: number; when?: WhenCondition }
+  | { op: 'heal'; value: number; per_combo?: number; when?: WhenCondition }
+  | { op: 'shield'; value: number; when?: WhenCondition }
+  | { op: 'status'; status: 'poxian' | 'dianxue'; value: number; when?: WhenCondition }
+  | { op: 'focus'; mult: number; when?: WhenCondition }
+  | { op: 'combo'; value: number; when?: WhenCondition }
+  | { op: 'shield_from_last_damage'; ratio: number; when?: WhenCondition };
+
+export interface ManualDef {
+  id: string;
+  name: string;
+  phase: Phase;
+  style: Style;
+  heavy: boolean;
+  cost: number;
+  rarity: Rarity;
+  effects: EffectDef[];
+  desc: string;
+}
+
+export interface SequenceComboDef {
+  id: string;
+  name: string;
+  type: 'sequence';
+  sequence: string[];
+  effects: EffectDef[];
+  hint: string;
+  desc: string;
+}
+
+export interface MeterComboDef {
+  id: string;
+  name: string;
+  type: 'meter';
+  quotas: Record<string, number>;
+  release: string;
+  effects: EffectDef[];
+  hint: string;
+  desc: string;
+}
+
+export type ComboDef = SequenceComboDef | MeterComboDef;
+
+export type IntentDef =
+  | { type: 'attack'; value: number }
+  | { type: 'defend'; value: number }
+  | { type: 'charge' }
+  | { type: 'drain'; value: number };
+
+export interface EnemyDef {
+  name: string;
+  hp: number;
+  elite?: boolean;
+  boss?: boolean;
+  intents: IntentDef[];
+}
+
+export type NodeKind = 'battle' | 'elite' | 'rest' | 'boss';
+
+export interface ChapterNodeDef {
+  kind: NodeKind;
+  enemy?: string;
+}
+
+export interface ManualInstance {
+  uid: string;
+  id: string;
+  level: 1 | 2 | 3;
+}
+
+export type Screen = 'title' | 'map' | 'prep' | 'battle' | 'draft' | 'victory';
+
+export interface DraftCard {
+  id: string;
+  locked: boolean;
+}
+
+export interface RunState {
+  seed: string;
+  rngState: number;
+  screen: Screen;
+  nodeIndex: number; // 0..7
+  completedNodes: boolean[];
+  hp: number;
+  maxHp: number;
+  maxQi: number;
+  gold: number;
+  slotsCount: number;
+  library: ManualInstance[];
+  slots: Array<string | null>; // length === slotsCount, stores uid or null
+  discoveredCombos: string[];
+  wins: number;
+  lockedCardId: string | null;
+  enemyAlert: boolean;
+  nextUid: number;
+  // Draft screen state
+  draftCards: DraftCard[];
+  draftRerolls: number;
+  draftRewardKind: 'battle' | 'elite' | 'boss';
+  // End summary
+  lastVictoryNodeKind: NodeKind | null;
+}
+
+export type FloatingTarget = 'player' | 'enemy' | 'banner';
+
+export interface BattleEvent {
+  type:
+    | 'turn_start'
+    | 'cast'
+    | 'fizzle'
+    | 'damage'
+    | 'true_damage'
+    | 'heal'
+    | 'shield'
+    | 'qi'
+    | 'focus'
+    | 'status'
+    | 'dianxue_resist'
+    | 'dianxue_closed'
+    | 'dianxue_crit'
+    | 'execute'
+    | 'combo_trigger'
+    | 'enemy_skip'
+    | 'enemy_action'
+    | 'victory'
+    | 'defeat';
+  text: string;
+  floatTarget?: FloatingTarget;
+  floatText?: string;
+  floatKind?: 'dmg' | 'crit' | 'heal' | 'shield' | 'qi' | 'status' | 'combo' | 'warn';
+  slotIndex?: number;
+}
+
+export interface BattlePlayerState {
+  hp: number;
+  maxHp: number;
+  qi: number;
+  maxQi: number;
+  critRate: number;
+  shield: number;
+  combo: number;
+  focus: boolean;
+  attackPlayedThisTurn: number;
+  seqIds: string[];
+  seqCombosTriggeredThisTurn: string[];
+  lastSkillDamage: number;
+}
+
+export interface BattleEnemyState {
+  id: string;
+  name: string;
+  hp: number;
+  maxHp: number;
+  shield: number;
+  poxian: number;
+  dianxueLayers: Array<1 | 2>;
+  dianxueAppliedCount: number;
+  chargeMult: 0 | 1.5 | 2;
+  intentIndex: number;
+  intents: IntentDef[];
+  elite: boolean;
+  boss: boolean;
+  alertBoost: number;
+}
+
+export interface BattleState {
+  turn: number;
+  phase: 'turn_start' | 'player_action' | 'enemy_action' | 'victory' | 'defeat';
+  slotCursor: number;
+  activeSlotIndex: number | null;
+  slots: Array<ManualInstance | null>;
+  player: BattlePlayerState;
+  enemy: BattleEnemyState;
+  meterProgress: Record<string, Record<string, number>>;
+  newlyDiscoveredCombos: string[];
+  defeatReason: string | null;
+  rewardKind: 'battle' | 'elite' | 'boss';
+}
+2. src/data.ts
+TypeScript
+import type { ComboDef, EnemyDef, ManualDef, ChapterNodeDef, Rarity, Phase, Style } from './types';
+
+export const DATA: {
+  manuals: ManualDef[];
+  combos: ComboDef[];
+  enemies: Record<string, EnemyDef>;
+  chapter: {
+    name: string;
+    nodes: ChapterNodeDef[];
+    rewards: {
+      battle: { gold: number; picks: number; rarity_bonus: number };
+      elite: { gold: number; picks: number; rarity_bonus: number };
+      boss: { gold: number; picks: number; rarity_bonus: number; slot: number };
+    };
+  };
+  labels: {
+    phase: Record<Phase, string>;
+    style: Record<Style, string>;
+    rarity: Record<string, string>;
+    intent: Record<string, string>;
+  };
+} = {
+  manuals: [
+    { id: 'tuna', name: '吐纳诀', phase: 'art', style: 'inner', heavy: false, cost: 0, rarity: 1, effects: [{ op: 'qi', value: 3 }], desc: '回复 3 点内力。' },
+    { id: 'jinzhong', name: '金钟罩', phase: 'art', style: 'inner', heavy: false, cost: 2, rarity: 1, effects: [{ op: 'shield', value: 8 }], desc: '获得 8 点护体。' },
+    { id: 'ningshen', name: '凝神诀', phase: 'art', style: 'inner', heavy: false, cost: 1, rarity: 2, effects: [{ op: 'focus', mult: 1.5 }], desc: '下一个招式伤害享受凝神（功力 +50%）。' },
+    { id: 'luohan', name: '罗汉拳', phase: 'opener', style: 'fist', heavy: false, cost: 1, rarity: 1, effects: [{ op: 'damage', value: 6 }, { op: 'status', status: 'poxian', value: 1, when: 'opener' }], desc: '造成 6 伤害。起手：施加 1 层破绽。' },
+    { id: 'yiyang', name: '一阳指', phase: 'opener', style: 'finger', heavy: false, cost: 2, rarity: 2, effects: [{ op: 'damage', value: 3 }, { op: 'status', status: 'dianxue', value: 1 }, { op: 'damage', value: 3, when: 'opener' }], desc: '造成 3 伤害并点穴。起手：再造成 3 伤害。' },
+    { id: 'chansi', name: '缠丝手', phase: 'opener', style: 'palm', heavy: false, cost: 1, rarity: 1, effects: [{ op: 'damage', value: 3 }, { op: 'status', status: 'poxian', value: 2 }, { op: 'status', status: 'poxian', value: 1, when: 'opener' }], desc: '造成 3 伤害，施加 2 层破绽。起手：额外 1 层。' },
+    { id: 'lianhuan', name: '连环腿', phase: 'link', style: 'leg', heavy: false, cost: 1, rarity: 1, effects: [{ op: 'damage', value: 3, hits: 2 }], desc: '造成 2 段 3 伤害（每段 +1 连击）。' },
+    { id: 'youlong', name: '游龙掌', phase: 'link', style: 'palm', heavy: false, cost: 2, rarity: 2, effects: [{ op: 'combo', value: 1, when: { target_has: 'poxian' } }, { op: 'damage', value: 7 }], desc: '造成 7 伤害。敌人有破绽时先额外 +1 连击（不消耗破绽）。' },
+    { id: 'huifeng', name: '回风剑', phase: 'link', style: 'sword', heavy: false, cost: 2, rarity: 2, effects: [{ op: 'damage', value: 5 }, { op: 'status', status: 'poxian', value: 1 }, { op: 'damage', value: 5, when: { combo_gte: 2 } }], desc: '造成 5 伤害并施加 1 层破绽。连击≥2 时再出一剑 5 伤害。' },
+    { id: 'kaishan', name: '开山掌', phase: 'finisher', style: 'palm', heavy: true, cost: 3, rarity: 2, effects: [{ op: 'damage', value: 10, per_combo: 3 }], desc: '重击。造成 10 + 3×连击 伤害。' },
+    { id: 'duoming', name: '夺命一剑', phase: 'finisher', style: 'sword', heavy: true, cost: 3, rarity: 3, effects: [{ op: 'damage', value: 8, crit_bonus: 0.3, crit_per_combo: 0.1 }], desc: '重击。造成 8 伤害，暴击率 +30%，每层连击再 +10%。' },
+    { id: 'huagong', name: '化功指', phase: 'finisher', style: 'finger', heavy: false, cost: 2, rarity: 3, effects: [{ op: 'damage', value: 4 }, { op: 'qi_per_combo', value: 1 }, { op: 'heal', value: 0, per_combo: 2 }], desc: '造成 4 伤害，每层连击回复 1 内力、2 生命。' }
+  ],
+  combos: [
+    { id: 'kanglong', name: '亢龙有悔', type: 'sequence', sequence: ['chansi', 'youlong', 'kaishan'], effects: [{ op: 'true_damage', value: 18 }], hint: '掌力层层递进，缠、游、开，三掌如龙……', desc: '缠丝手→游龙掌→开山掌：追加 18 点真实伤害。' },
+    { id: 'pojian', name: '独孤九剑·破剑式', type: 'sequence', sequence: ['huifeng', 'ningshen', 'duoming'], effects: [{ op: 'damage', value: 2, hits: 9 }], hint: '剑势回旋之后凝神一瞬，方可夺命。', desc: '回风剑→凝神诀→夺命一剑：追加 9 段 2 伤害（不暴击、不加连击）。' },
+    { id: 'fumo', name: '金刚伏魔', type: 'sequence', sequence: ['luohan', 'jinzhong', 'kaishan'], effects: [{ op: 'shield_from_last_damage', ratio: 0.5 }, { op: 'status', status: 'dianxue', value: 1 }], hint: '拳出罗汉，身披金钟，一掌开山。', desc: '罗汉拳→金钟罩→开山掌：获得开山掌伤害 50% 的护体，并点穴敌人。' },
+    { id: 'xianglong', name: '降龙十八掌', type: 'meter', quotas: { chansi: 2, youlong: 2 }, release: 'kaishan', effects: [{ op: 'true_damage', value: 24 }], hint: '缠丝积势，游龙运劲，开山一掌降龙出。', desc: '本场成功打出缠丝手、游龙掌各 2 次后气槽充满；充满后下一次成功打出开山掌触发，追加 24 点真实伤害并清槽（本场可再充）。不要求同一回合或顺序。' }
+  ],
+  enemies: {
+    bandit: { name: '山贼', hp: 30, intents: [{ type: 'attack', value: 6 }, { type: 'attack', value: 8 }] },
+    swordsman: { name: '游方刀客', hp: 38, intents: [{ type: 'attack', value: 7 }, { type: 'charge' }, { type: 'attack', value: 7 }] },
+    guard: { name: '铁甲护卫', hp: 45, intents: [{ type: 'defend', value: 10 }, { type: 'attack', value: 9 }] },
+    witch: { name: '毒娘子', hp: 36, intents: [{ type: 'drain', value: 3 }, { type: 'attack', value: 8 }] },
+    elite_monk: { name: '少林叛僧', hp: 70, elite: true, intents: [{ type: 'defend', value: 12 }, { type: 'attack', value: 10 }, { type: 'charge' }, { type: 'attack', value: 9 }] },
+    elite_twin: { name: '黑白双煞', hp: 80, elite: true, intents: [{ type: 'attack', value: 8 }, { type: 'drain', value: 4 }, { type: 'attack', value: 12 }] },
+    boss_jindao: { name: '金刀寨主', hp: 140, boss: true, intents: [{ type: 'attack', value: 10 }, { type: 'defend', value: 15 }, { type: 'charge' }, { type: 'attack', value: 12 }, { type: 'drain', value: 4 }] }
+  },
+  chapter: {
+    name: '风陵渡',
+    nodes: [
+      { kind: 'battle', enemy: 'bandit' },
+      { kind: 'battle', enemy: 'swordsman' },
+      { kind: 'elite', enemy: 'elite_monk' },
+      { kind: 'battle', enemy: 'guard' },
+      { kind: 'battle', enemy: 'witch' },
+      { kind: 'elite', enemy: 'elite_twin' },
+      { kind: 'rest' },
+      { kind: 'boss', enemy: 'boss_jindao' }
+    ],
+    rewards: {
+      battle: { gold: 10, picks: 3, rarity_bonus: 0 },
+      elite: { gold: 25, picks: 3, rarity_bonus: 1 },
+      boss: { gold: 50, picks: 3, rarity_bonus: 2, slot: 1 }
+    }
+  },
+  labels: {
+    phase: { opener: '起手', link: '承接', finisher: '收招', art: '心法' },
+    style: { fist: '拳', palm: '掌', sword: '剑', finger: '指', leg: '腿', inner: '内功' },
+    rarity: { '1': '凡品', '2': '良品', '3': '上品' },
+    intent: { attack: '攻击', defend: '防御', charge: '蓄力', drain: '削内力' }
+  }
+};
+
+export const MANUAL_MAP: Record<string, ManualDef> = Object.fromEntries(
+  DATA.manuals.map((m) => [m.id, m])
+);
+
+export const COMBO_MAP: Record<string, ComboDef> = Object.fromEntries(
+  DATA.combos.map((c) => [c.id, c])
+);
+
+export const STYLE_EMOJI: Record<Style, string> = {
+  fist: '👊',
+  palm: '🖐️',
+  sword: '⚔️',
+  finger: '👆',
+  leg: '🦵',
+  inner: '☯️'
+};
+
+export const ENEMY_EMOJI: Record<string, string> = {
+  bandit: '🥷',
+  swordsman: '🗡️',
+  guard: '🛡️',
+  witch: '🐍',
+  elite_monk: '📿',
+  elite_twin: '🎭',
+  boss_jindao: '👑'
+};
+3. src/rng.ts
+TypeScript
+/**
+ * 确定性种子 RNG（xmur3 字符串哈希 + mulberry32）
+ * 全程不使用 Math.random()
+ */
+export function hashSeed(seed: string): number {
+  let h = 1779033703 ^ seed.length;
+  for (let i = 0; i < seed.length; i++) {
+    h = Math.imul(h ^ seed.charCodeAt(i), 3432918353);
+    h = (h << 13) | (h >>> 19);
+  }
+  h = Math.imul(h ^ (h >>> 16), 2246822507);
+  h = Math.imul(h ^ (h >>> 13), 3266489909);
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+export function mulberry32Next(state: number): { value: number; nextState: number } {
+  const nextState = (state + 0x6d2b79f5) >>> 0;
+  let t = nextState;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  const value = ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  return { value, nextState };
+}
+
+export class SeededRng {
+  private state: number;
+
+  constructor(initialState: number) {
+    this.state = initialState >>> 0;
+  }
+
+  rng(): number {
+    const res = mulberry32Next(this.state);
+    this.state = res.nextState;
+    return res.value;
+  }
+
+  chance(p: number): boolean {
+    return this.rng() < p;
+  }
+
+  getState(): number {
+    return this.state >>> 0;
+  }
+}
+
+export function generateRandomSeedString(): string {
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    const buf = new Uint32Array(1);
+    crypto.getRandomValues(buf);
+    return String((buf[0] % 900000) + 100000);
+  }
+  return String((Date.now() % 900000) + 100000);
+}
+4. src/engine.ts
+TypeScript
+import { COMBO_MAP, DATA, MANUAL_MAP } from './data';
+import { SeededRng, hashSeed } from './rng';
+import type {
+  BattleEnemyState,
+  BattleEvent,
+  BattleState,
+  DraftCard,
+  EffectDef,
+  ManualDef,
+  ManualInstance,
+  RunState,
+  SequenceComboDef,
+  WhenCondition
+} from './types';
+
+export const MAX_LIBRARY_SIZE = 8;
+export const MAX_SLOTS_SIZE = 7;
+export const LOCK_COST = 8;
+export const FORGET_REFUND = 5;
+export const SKIP_BONUS = 5;
+
+const RARITY_BASE_WEIGHT: Record<number, number> = {
+  1: 60,
+  2: 30,
+  3: 10
+};
+
+export function createInitialRun(seed: string): RunState {
+  const cleanSeed = seed.trim() || '123456';
+  const rngState = hashSeed(cleanSeed);
+  const openingIds = ['tuna', 'luohan', 'lianhuan', 'jinzhong'];
+  const library: ManualInstance[] = openingIds.map((id, idx) => ({
+    uid: `m_${idx + 1}`,
+    id,
+    level: 1
+  }));
+  return {
+    seed: cleanSeed,
+    rngState,
+    screen: 'map',
+    nodeIndex: 0,
+    completedNodes: DATA.chapter.nodes.map(() => false),
+    hp: 50,
+    maxHp: 50,
+    maxQi: 10,
+    gold: 0,
+    slotsCount: 4,
+    library,
+    slots: library.map((m) => m.uid),
+    discoveredCombos: [],
+    wins: 0,
+    lockedCardId: null,
+    enemyAlert: false,
+    nextUid: 5,
+    draftCards: [],
+    draftRerolls: 0,
+    draftRewardKind: 'battle',
+    lastVictoryNodeKind: null
+  };
+}
+
+export function getMasteryMult(level: 1 | 2 | 3): number {
+  return 1 + (level - 1) * 0.5;
+}
+
+export function getMasteryExtra(level: 1 | 2 | 3): number {
+  return (level - 1) * 0.5;
+}
+
+/** 江湖传闻：藏经阁中拥有该绝学配方里 >= 2 种不同 id */
+export function getVisibleRumors(library: ManualInstance[]) {
+  const ownedIds = new Set(library.map((m) => m.id));
+  return DATA.combos.filter((combo) => {
+    const recipeIds =
+      combo.type === 'sequence'
+        ? Array.from(new Set(combo.sequence))
+        : Array.from(new Set([...Object.keys(combo.quotas), combo.release]));
+    const count = recipeIds.filter((id) => ownedIds.has(id)).length;
+    return count >= 2;
+  });
+}
+
+/** 编排页实时预览：检测当前套路在一轮内会按顺序触发的顺序绝学 */
+export function previewSequenceCombos(
+  slots: Array<string | null>,
+  library: ManualInstance[]
+): SequenceComboDef[] {
+  const libMap = new Map(library.map((m) => [m.uid, m]));
+  const ids = slots
+    .map((uid) => (uid ? libMap.get(uid)?.id ?? null : null))
+    .filter((id): id is string => id !== null);
+
+  const triggered: SequenceComboDef[] = [];
+  const triggeredIds = new Set<string>();
+  const seqHistory: string[] = [];
+
+  for (const id of ids) {
+    seqHistory.push(id);
+    for (const combo of DATA.combos) {
+      if (combo.type !== 'sequence') continue;
+      if (triggeredIds.has(combo.id)) continue;
+      const len = combo.sequence.length;
+      if (seqHistory.length >= len) {
+        const tail = seqHistory.slice(seqHistory.length - len);
+        if (tail.every((val, idx) => val === combo.sequence[idx])) {
+          triggered.push(combo);
+          triggeredIds.add(combo.id);
+        }
+      }
+    }
+  }
+  return triggered;
+}
+
+export function getRerollCost(wins: number, rerollsThisDraft: number): number {
+  return 6 + 2 * wins + 4 * rerollsThisDraft;
+}
+
+function weightedPickManual(
+  pool: ManualDef[],
+  rarityBonus: number,
+  rng: SeededRng
+): ManualDef {
+  const weights = pool.map(
+    (m) => RARITY_BASE_WEIGHT[m.rarity] * (1 + rarityBonus * (m.rarity - 1))
+  );
+  const total = weights.reduce((a, b) => a + b, 0);
+  let r = rng.rng() * total;
+  for (let i = 0; i < pool.length; i++) {
+    r -= weights[i];
+    if (r <= 0) return pool[i];
+  }
+  return pool[pool.length - 1];
+}
+
+export function rollDraftCards(
+  rarityBonus: number,
+  lockedCardId: string | null,
+  rngState: number
+): { cards: DraftCard[]; nextRngState: number } {
+  const rng = new SeededRng(rngState);
+  const cards: DraftCard[] = [];
+  const usedIds = new Set<string>();
+
+  if (lockedCardId && MANUAL_MAP[lockedCardId]) {
+    cards.push({ id: lockedCardId, locked: true });
+    usedIds.add(lockedCardId);
+  }
+
+  while (cards.length < 3) {
+    const remaining = DATA.manuals.filter((m) => !usedIds.has(m.id));
+    const picked = weightedPickManual(remaining, rarityBonus, rng);
+    usedIds.add(picked.id);
+    cards.push({ id: picked.id, locked: false });
+  }
+
+  return { cards, nextRngState: rng.getState() };
+}
+
+export function rerollDraftCards(
+  currentCards: DraftCard[],
+  rarityBonus: number,
+  rngState: number
+): { cards: DraftCard[]; nextRngState: number } {
+  const locked = currentCards.find((c) => c.locked) ?? null;
+  return rollDraftCards(rarityBonus, locked ? locked.id : null, rngState);
+}
+
+export function fuseManuals(
+  run: RunState,
+  uidA: string,
+  uidB: string
+): RunState | null {
+  if (uidA === uidB) return null;
+  const a = run.library.find((m) => m.uid === uidA);
+  const b = run.library.find((m) => m.uid === uidB);
+  if (!a || !b || a.id !== b.id) return null;
+  const maxLv = Math.max(a.level, b.level);
+  if (maxLv >= 3) return null;
+
+  // Prefer keeping the equipped one if only one is equipped
+  const aEquipped = run.slots.includes(uidA);
+  const bEquipped = run.slots.includes(uidB);
+  const keepUid = !aEquipped && bEquipped ? uidB : uidA;
+  const dropUid = keepUid === uidA ? uidB : uidA;
+  const newLevel = Math.min(3, maxLv + 1) as 1 | 2 | 3;
+
+  return {
+    ...run,
+    library: run.library
+      .filter((m) => m.uid !== dropUid)
+      .map((m) => (m.uid === keepUid ? { ...m, level: newLevel } : m)),
+    slots: run.slots.map((s) => (s === dropUid ? null : s))
+  };
+}
+
+export function forgetManual(run: RunState, uid: string): RunState {
+  if (!run.library.some((m) => m.uid === uid)) return run;
+  return {
+    ...run,
+    gold: run.gold + FORGET_REFUND,
+    library: run.library.filter((m) => m.uid !== uid),
+    slots: run.slots.map((s) => (s === uid ? null : s))
+  };
+}
+
+export function createBattleState(run: RunState, nodeIndex: number): BattleState {
+  const node = DATA.chapter.nodes[nodeIndex];
+  if (!node || !node.enemy) {
+    throw new Error('Invalid battle node');
+  }
+  const enemyDef = DATA.enemies[node.enemy];
+  const libMap = new Map(run.library.map((m) => [m.uid, m]));
+  const slots = run.slots.map((uid) => (uid ? libMap.get(uid) ?? null : null));
+
+  const meterProgress: Record<string, Record<string, number>> = {};
+  for (const combo of DATA.combos) {
+    if (combo.type === 'meter') {
+      meterProgress[combo.id] = Object.fromEntries(
+        Object.keys(combo.quotas).map((k) => [k, 0])
+      );
+    }
+  }
+
+  return {
+    turn: 0,
+    phase: 'turn_start',
+    slotCursor: 0,
+    activeSlotIndex: null,
+    slots,
+    player: {
+      hp: run.hp,
+      maxHp: run.maxHp,
+      qi: 3,
+      maxQi: run.maxQi,
+      critRate: 0.1,
+      shield: 0,
+      combo: 0,
+      focus: false,
+      attackPlayedThisTurn: 0,
+      seqIds: [],
+      seqCombosTriggeredThisTurn: [],
+      lastSkillDamage: 0
+    },
+    enemy: {
+      id: node.enemy,
+      name: enemyDef.name,
+      hp: enemyDef.hp,
+      maxHp: enemyDef.hp,
+      shield: 0,
+      poxian: 0,
+      dianxueLayers: [],
+      dianxueAppliedCount: 0,
+      chargeMult: 0,
+      intentIndex: 0,
+      intents: enemyDef.intents,
+      elite: !!enemyDef.elite,
+      boss: !!enemyDef.boss,
+      alertBoost: run.enemyAlert ? 2 : 0
+    },
+    meterProgress,
+    newlyDiscoveredCombos: [],
+    defeatReason: null,
+    rewardKind: node.kind === 'elite' ? 'elite' : node.kind === 'boss' ? 'boss' : 'battle'
+  };
+}
+
+function cloneBattle(b: BattleState): BattleState {
+  return {
+    ...b,
+    player: {
+      ...b.player,
+      seqIds: [...b.player.seqIds],
+      seqCombosTriggeredThisTurn: [...b.player.seqCombosTriggeredThisTurn]
+    },
+    enemy: {
+      ...b.enemy,
+      dianxueLayers: [...b.enemy.dianxueLayers]
+    },
+    meterProgress: Object.fromEntries(
+      Object.entries(b.meterProgress).map(([k, v]) => [k, { ...v }])
+    ),
+    newlyDiscoveredCombos: [...b.newlyDiscoveredCombos]
+  };
+}
+
+function nextNonEmptySlot(slots: Array<ManualInstance | null>, start: number): number {
+  for (let i = start; i < slots.length; i++) {
+    if (slots[i] !== null) return i;
+  }
+  return -1;
+}
+
+function checkWhen(
+  when: WhenCondition | undefined,
+  isOpener: boolean,
+  combo: number,
+  enemyPoxian: number
+): boolean {
+  if (!when) return true;
+  if (when === 'opener') return isOpener;
+  if ('combo_gte' in when) return combo >= when.combo_gte;
+  if ('target_has' in when && when.target_has === 'poxian') return enemyPoxian > 0;
+  return false;
+}
+
+function applyDianxue(
+  enemy: BattleEnemyState,
+  count: number,
+  rng: SeededRng,
+  events: BattleEvent[]
+) {
+  for (let i = 0; i < count; i++) {
+    if (enemy.boss && rng.chance(0.3)) {
+      events.push({
+        type: 'dianxue_resist',
+        text: `${enemy.name}「抵抗点穴」！`,
+        floatTarget: 'enemy',
+        floatText: '抵抗点穴',
+        floatKind: 'warn'
+      });
+      continue;
+    }
+    if (enemy.dianxueAppliedCount >= 2) {
+      events.push({
+        type: 'dianxue_closed',
+        text: `${enemy.name}「穴道已闭」，无法再被点穴！`,
+        floatTarget: 'enemy',
+        floatText: '穴道已闭',
+        floatKind: 'warn'
+      });
+      continue;
+    }
+    enemy.dianxueAppliedCount += 1;
+    const tier = enemy.dianxueAppliedCount as 1 | 2;
+    enemy.dianxueLayers.push(tier);
+    events.push({
+      type: 'status',
+      text: `${enemy.name}被点穴（第 ${tier} 次${tier === 2 ? '·弱化' : ''}）`,
+      floatTarget: 'enemy',
+      floatText: tier === 1 ? '点穴' : '点穴(弱)',
+      floatKind: 'status'
+    });
+  }
+}
+
+function resolveEffects(
+  effects: EffectDef[],
+  opts: {
+    b: BattleState;
+    rng: SeededRng;
+    events: BattleEvent[];
+    isOpener: boolean;
+    preCombo: number;
+    masteryExtra: number;
+    masteryMult: number;
+    usedFocus: boolean;
+    linkMult: number;
+    manualCritMult: number;
+    isComboEffect: boolean;
+    slotIndex?: number;
+  }
+): number {
+  const {
+    b,
+    rng,
+    events,
+    isOpener,
+    preCombo,
+    masteryExtra,
+    masteryMult,
+    usedFocus,
+    linkMult,
+    manualCritMult,
+    isComboEffect,
+    slotIndex
+  } = opts;
+  const { player, enemy } = b;
+  let totalDamageDealt = 0;
+
+  for (const eff of effects) {
+    if (enemy.hp <= 0) break;
+    if (!checkWhen(eff.when, isOpener, player.combo, enemy.poxian)) continue;
+
+    switch (eff.op) {
+      case 'damage': {
+        const hits = eff.hits ?? 1;
+        for (let h = 0; h < hits; h++) {
+          if (enemy.hp <= 0) break;
+          // 1. 基础值
+          const base = eff.value + (eff.per_combo ?? 0) * player.combo;
+          // 2. 功力加成（加算封顶 +150%）
+          const gongliExtra = Math.min(1.5, masteryExtra + (usedFocus ? 0.5 : 0));
+          const gongliMult = 1 + gongliExtra;
+          // 3. 破势加成（加算封顶 +150%）
+          const consumedPoxian = enemy.poxian;
+          enemy.poxian = 0;
+          const poshiMult = 1 + Math.min(consumedPoxian * 0.25, 1.5);
+          // 4. 承势倍率
+          const chengshiMult = linkMult;
+          // 5. 暴击倍率（绝学不暴击）
+          const critMult = isComboEffect ? 1 : manualCritMult;
+          // 6. 伤害结算
+          const rawDmg = Math.round(
+            base * gongliMult * poshiMult * chengshiMult * critMult
+          );
+          const shieldAbs = Math.min(enemy.shield, rawDmg);
+          enemy.shield -= shieldAbs;
+          const hpDmg = rawDmg - shieldAbs;
+          enemy.hp = Math.max(0, enemy.hp - hpDmg);
+          totalDamageDealt += rawDmg;
+
+          const tags: string[] = [];
+          if (critMult > 1) tags.push(`暴击×${critMult}`);
+          if (consumedPoxian > 0) tags.push(`破势+${consumedPoxian}层`);
+          if (chengshiMult < 1) tags.push('接不上×0.5');
+          if (usedFocus) tags.push('凝神');
+          const tagStr = tags.length ? `（${tags.join('、')}）` : '';
+
+          events.push({
+            type: 'damage',
+            slotIndex,
+            text: `造成 ${rawDmg} 伤害${shieldAbs > 0 ? `（护体抵消 ${shieldAbs}）` : ''}${tagStr}`,
+            floatTarget: 'enemy',
+            floatText: critMult > 1 ? `暴击 -${rawDmg}!` : `-${rawDmg}`,
+            floatKind: critMult > 1 ? 'crit' : 'dmg'
+          });
+
+          // 7. 处决：op=damage 且消耗破绽 >= 3 层，扣血后 0 < hp < 25% maxHp
+          if (
+            !isComboEffect &&
+            consumedPoxian >= 3 &&
+            enemy.hp > 0 &&
+            enemy.hp < enemy.maxHp * 0.25
+          ) {
+            enemy.hp = 0;
+            events.push({
+              type: 'execute',
+              slotIndex,
+              text: `破势处决！${enemy.name}生命低于 25%，当场伏诛！`,
+              floatTarget: 'enemy',
+              floatText: '处决！',
+              floatKind: 'crit'
+            });
+          }
+
+          // 每段命中连击 +1（绝学不加连击）
+          if (!isComboEffect) {
+            player.combo += 1;
+          }
+        }
+        break;
+      }
+
+      case 'true_damage': {
+        enemy.hp = Math.max(0, enemy.hp - eff.value);
+        totalDamageDealt += eff.value;
+        events.push({
+          type: 'true_damage',
+          slotIndex,
+          text: `造成 ${eff.value} 点真实伤害（无视护体）`,
+          floatTarget: 'enemy',
+          floatText: `真伤 -${eff.value}`,
+          floatKind: 'crit'
+        });
+        break;
+      }
+
+      case 'qi': {
+        const gain = Math.round(eff.value * masteryMult);
+        const actual = Math.min(player.maxQi - player.qi, gain);
+        player.qi += actual;
+        events.push({
+          type: 'qi',
+          slotIndex,
+          text: `回复 ${actual} 点内力`,
+          floatTarget: 'player',
+          floatText: `+${actual} 内力`,
+          floatKind: 'qi'
+        });
+        break;
+      }
+
+      case 'qi_per_combo': {
+        const gain = eff.value * preCombo;
+        const actual = Math.min(player.maxQi - player.qi, gain);
+        player.qi += actual;
+        if (gain > 0) {
+          events.push({
+            type: 'qi',
+            slotIndex,
+            text: `依出招前 ${preCombo} 层连击回复 ${actual} 点内力`,
+            floatTarget: 'player',
+            floatText: `+${actual} 内力`,
+            floatKind: 'qi'
+          });
+        }
+        break;
+      }
+
+      case 'heal': {
+        const rawHeal = Math.round((eff.value + (eff.per_combo ?? 0) * preCombo) * masteryMult);
+        const actual = Math.min(player.maxHp - player.hp, rawHeal);
+        player.hp += actual;
+        if (rawHeal > 0) {
+          events.push({
+            type: 'heal',
+            slotIndex,
+            text: `回复 ${actual} 点生命`,
+            floatTarget: 'player',
+            floatText: `+${actual} 生命`,
+            floatKind: 'heal'
+          });
+        }
+        break;
+      }
+
+      case 'shield': {
+        const gain = Math.round(eff.value * masteryMult);
+        player.shield += gain;
+        events.push({
+          type: 'shield',
+          slotIndex,
+          text: `获得 ${gain} 点护体`,
+          floatTarget: 'player',
+          floatText: `+${gain} 护体`,
+          floatKind: 'shield'
+        });
+        break;
+      }
+
+      case 'shield_from_last_damage': {
+        const gain = Math.round(player.lastSkillDamage * eff.ratio);
+        player.shield += gain;
+        events.push({
+          type: 'shield',
+          slotIndex,
+          text: `护体流转，获得 ${gain} 点护体（上一招伤害 ${player.lastSkillDamage} 的 ${Math.round(eff.ratio * 100)}%）`,
+          floatTarget: 'player',
+          floatText: `+${gain} 护体`,
+          floatKind: 'shield'
+        });
+        break;
+      }
+
+      case 'status': {
+        if (eff.status === 'poxian') {
+          enemy.poxian += eff.value;
+          events.push({
+            type: 'status',
+            slotIndex,
+            text: `施加 ${eff.value} 层破绽（当前 ${enemy.poxian} 层）`,
+            floatTarget: 'enemy',
+            floatText: `+${eff.value} 破绽`,
+            floatKind: 'status'
+          });
+        } else if (eff.status === 'dianxue') {
+          applyDianxue(enemy, eff.value, rng, events);
+        }
+        break;
+      }
+
+      case 'focus': {
+        player.focus = true;
+        events.push({
+          type: 'focus',
+          slotIndex,
+          text: `进入凝神状态（下一次伤害招式功力 +50%）`,
+          floatTarget: 'player',
+          floatText: '凝神',
+          floatKind: 'qi'
+        });
+        break;
+      }
+
+      case 'combo': {
+        player.combo += eff.value;
+        events.push({
+          type: 'status',
+          slotIndex,
+          text: `先手蓄势，连击 +${eff.value}（当前 ${player.combo}）`,
+          floatTarget: 'player',
+          floatText: `+${eff.value} 连击`,
+          floatKind: 'combo'
+        });
+        break;
+      }
+    }
+  }
+
+  return totalDamageDealt;
+}
+
+export function stepBattle(
+  state: BattleState,
+  rngState: number,
+  knownDiscoveredCombos: string[]
+): { nextState: BattleState; nextRngState: number; events: BattleEvent[] } {
+  if (state.phase === 'victory' || state.phase === 'defeat') {
+    return { nextState: state, nextRngState: rngState, events: [] };
+  }
+
+  const b = cloneBattle(state);
+  const rng = new SeededRng(rngState);
+  const events: BattleEvent[] = [];
+
+  if (b.phase === 'turn_start') {
+    b.turn += 1;
+    b.activeSlotIndex = null;
+
+    if (b.turn > 20) {
+      b.phase = 'defeat';
+      b.defeatReason = '力竭（超过 20 回合未分胜负）';
+      events.push({
+        type: 'defeat',
+        text: '第 21 回合将至，真气耗尽，力竭而败！',
+        floatTarget: 'banner',
+        floatText: '力竭失败',
+        floatKind: 'warn'
+      });
+      return { nextState: b, nextRngState: rng.getState(), events };
+    }
+
+    b.player.shield = 0;
+    b.player.combo = 0;
+    b.player.seqIds = [];
+    b.player.seqCombosTriggeredThisTurn = [];
+    b.player.attackPlayedThisTurn = 0;
+    b.player.lastSkillDamage = 0;
+
+    const qiGain = Math.min(b.player.maxQi - b.player.qi, 3);
+    b.player.qi += qiGain;
+
+    events.push({
+      type: 'turn_start',
+      text: `—— 第 ${b.turn} 回合开始：恢复 ${qiGain} 点内力（当前 ${b.player.qi}/${b.player.maxQi}）——`,
+      floatTarget: 'player',
+      floatText: `+${qiGain} 内力`,
+      floatKind: 'qi'
+    });
+
+    const firstSlot = nextNonEmptySlot(b.slots, 0);
+    if (firstSlot === -1) {
+      b.slotCursor = b.slots.length;
+      b.phase = 'enemy_action';
+    } else {
+      b.slotCursor = firstSlot;
+      b.phase = 'player_action';
+    }
+    return { nextState: b, nextRngState: rng.getState(), events };
+  }
+
+  if (b.phase === 'player_action') {
+    const slotIdx = b.slotCursor;
+    const inst = b.slots[slotIdx];
+    if (!inst) {
+      const nxt = nextNonEmptySlot(b.slots, slotIdx + 1);
+      if (nxt === -1) {
+        b.phase = 'enemy_action';
+        b.activeSlotIndex = null;
+      } else {
+        b.slotCursor = nxt;
+      }
+      return { nextState: b, nextRngState: rng.getState(), events };
+    }
+
+    const manual = MANUAL_MAP[inst.id];
+    b.activeSlotIndex = slotIdx;
+
+    // 扣费检查 -> 断招
+    if (b.player.qi < manual.cost) {
+      b.player.combo = 0;
+      b.player.seqIds = [];
+      events.push({
+        type: 'fizzle',
+        slotIndex: slotIdx,
+        text: `[槽${slotIdx + 1}] ${manual.name} 内力不足（需 ${manual.cost}，余 ${b.player.qi}）→ 断招！连击与绝学序列清空`,
+        floatTarget: 'player',
+        floatText: '断招！',
+        floatKind: 'warn'
+      });
+
+      const nxt = nextNonEmptySlot(b.slots, slotIdx + 1);
+      if (nxt === -1) {
+        b.phase = 'enemy_action';
+      } else {
+        b.slotCursor = nxt;
+      }
+      return { nextState: b, nextRngState: rng.getState(), events };
+    }
+
+    // 正常出招
+    b.player.qi -= manual.cost;
+    const isAttack = manual.phase !== 'art';
+    const preCombo = b.player.combo;
+    let isOpener = false;
+    if (isAttack) {
+      isOpener = b.player.attackPlayedThisTurn === 0;
+      b.player.attackPlayedThisTurn += 1;
+    }
+
+    const linkMult = manual.phase === 'link' && preCombo === 0 ? 0.5 : 1;
+    const masteryExtra = getMasteryExtra(inst.level);
+    const masteryMult = getMasteryMult(inst.level);
+
+    // 凝神检查（带 damage 效果的招式消耗）
+    const hasDamage = manual.effects.some((e) => e.op === 'damage');
+    const usedFocus = hasDamage && b.player.focus;
+    if (usedFocus) {
+      b.player.focus = false;
+    }
+
+    // 重击消耗点穴
+    let guaranteedCritMult: number | null = null;
+    if (manual.heavy && b.enemy.dianxueLayers.length > 0) {
+      const tier = b.enemy.dianxueLayers.shift()!;
+      guaranteedCritMult = tier === 1 ? 2 : 1.5;
+      events.push({
+        type: 'dianxue_crit',
+        slotIndex: slotIdx,
+        text: `${manual.name}重击借点穴之力，必定暴击（×${guaranteedCritMult}）！`
+      });
+    }
+
+    // 本招暴击判定（只判定一次，多段共用）
+    let manualCritMult = 1;
+    if (hasDamage) {
+      if (guaranteedCritMult !== null) {
+        manualCritMult = guaranteedCritMult;
+      } else {
+        const firstDmg = manual.effects.find((e) => e.op === 'damage') as
+          | Extract<EffectDef, { op: 'damage' }>
+          | undefined;
+        const critBonus = firstDmg?.crit_bonus ?? 0;
+        const critPerCombo = firstDmg?.crit_per_combo ?? 0;
+        const totalCritRate = Math.min(
+          1,
+          Math.max(0, b.player.critRate + critBonus + critPerCombo * preCombo)
+        );
+        manualCritMult = rng.chance(totalCritRate) ? 2 : 1;
+      }
+    }
+
+    events.push({
+      type: 'cast',
+      slotIndex: slotIdx,
+      text: `[槽${slotIdx + 1}] 使出「${manual.name}」${inst.level > 1 ? `Lv.${inst.level}` : ''}（耗内力 ${manual.cost}${isOpener ? '·起手' : ''}${linkMult < 1 ? '·接不上' : ''}）`
+    });
+
+    const manualDmg = resolveEffects(manual.effects, {
+      b,
+      rng,
+      events,
+      isOpener,
+      preCombo,
+      masteryExtra,
+      masteryMult,
+      usedFocus,
+      linkMult,
+      manualCritMult,
+      isComboEffect: false,
+      slotIndex: slotIdx
+    });
+
+    b.player.lastSkillDamage = manualDmg;
+
+    // 收招自身效果结束后连击清零，再检测绝学
+    if (manual.phase === 'finisher') {
+      b.player.combo = 0;
+    }
+
+    // 写入连续成功出招序列
+    b.player.seqIds.push(manual.id);
+
+    // 若敌人已阵亡，立即胜利
+    if (b.enemy.hp <= 0) {
+      b.phase = 'victory';
+      events.push({
+        type: 'victory',
+        text: `击败了 ${b.enemy.name}！`,
+        floatTarget: 'banner',
+        floatText: '胜 利',
+        floatKind: 'combo'
+      });
+      return { nextState: b, nextRngState: rng.getState(), events };
+    }
+
+    // 检测 A. 顺序绝学（每回合最多一次）
+    for (const combo of DATA.combos) {
+      if (b.enemy.hp <= 0) break;
+      if (combo.type !== 'sequence') continue;
+      if (b.player.seqCombosTriggeredThisTurn.includes(combo.id)) continue;
+
+      const len = combo.sequence.length;
+      if (b.player.seqIds.length >= len) {
+        const tail = b.player.seqIds.slice(b.player.seqIds.length - len);
+        if (tail.every((val, i) => val === combo.sequence[i])) {
+          b.player.seqCombosTriggeredThisTurn.push(combo.id);
+          if (
+            !knownDiscoveredCombos.includes(combo.id) &&
+            !b.newlyDiscoveredCombos.includes(combo.id)
+          ) {
+            b.newlyDiscoveredCombos.push(combo.id);
+          }
+
+          events.push({
+            type: 'combo_trigger',
+            slotIndex: slotIdx,
+            text: `★ 触发绝学【${combo.name}】！`,
+            floatTarget: 'banner',
+            floatText: `绝学 · ${combo.name}！`,
+            floatKind: 'combo'
+          });
+
+          resolveEffects(combo.effects, {
+            b,
+            rng,
+            events,
+            isOpener: false,
+            preCombo: b.player.combo,
+            masteryExtra: 0,
+            masteryMult: 1,
+            usedFocus: false,
+            linkMult: 1,
+            manualCritMult: 1,
+            isComboEffect: true,
+            slotIndex: slotIdx
+          });
+        }
+      }
+    }
+
+    if (b.enemy.hp <= 0) {
+      b.phase = 'victory';
+      events.push({
+        type: 'victory',
+        text: `击败了 ${b.enemy.name}！`,
+        floatTarget: 'banner',
+        floatText: '胜 利',
+        floatKind: 'combo'
+      });
+      return { nextState: b, nextRngState: rng.getState(), events };
+    }
+
+    // 检测 B. 蓄势绝学（先判定是否已满且打出 release，否则累计配额）
+    for (const combo of DATA.combos) {
+      if (b.enemy.hp <= 0) break;
+      if (combo.type !== 'meter') continue;
+      const prog = b.meterProgress[combo.id];
+      const isFull = Object.entries(combo.quotas).every(
+        ([id, req]) => (prog[id] ?? 0) >= req
+      );
+
+      if (isFull && manual.id === combo.release) {
+        if (
+          !knownDiscoveredCombos.includes(combo.id) &&
+          !b.newlyDiscoveredCombos.includes(combo.id)
+        ) {
+          b.newlyDiscoveredCombos.push(combo.id);
+        }
+        events.push({
+          type: 'combo_trigger',
+          slotIndex: slotIdx,
+          text: `★ 蓄势圆满！触发绝学【${combo.name}】！`,
+          floatTarget: 'banner',
+          floatText: `绝学 · ${combo.name}！`,
+          floatKind: 'combo'
+        });
+
+        resolveEffects(combo.effects, {
+          b,
+          rng,
+          events,
+          isOpener: false,
+          preCombo: b.player.combo,
+          masteryExtra: 0,
+          masteryMult: 1,
+          usedFocus: false,
+          linkMult: 1,
+          manualCritMult: 1,
+          isComboEffect: true,
+          slotIndex: slotIdx
+        });
+
+        // 清槽并可再次累计
+        for (const key of Object.keys(combo.quotas)) {
+          prog[key] = 0;
+        }
+      } else if (!isFull && combo.quotas[manual.id] !== undefined) {
+        if ((prog[manual.id] ?? 0) < combo.quotas[manual.id]) {
+          prog[manual.id] = (prog[manual.id] ?? 0) + 1;
+        }
+      }
+    }
+
+    if (b.enemy.hp <= 0) {
+      b.phase = 'victory';
+      events.push({
+        type: 'victory',
+        text: `击败了 ${b.enemy.name}！`,
+        floatTarget: 'banner',
+        floatText: '胜 利',
+        floatKind: 'combo'
+      });
+      return { nextState: b, nextRngState: rng.getState(), events };
+    }
+
+    const nxt = nextNonEmptySlot(b.slots, slotIdx + 1);
+    if (nxt === -1) {
+      b.phase = 'enemy_action';
+    } else {
+      b.slotCursor = nxt;
+    }
+    return { nextState: b, nextRngState: rng.getState(), events };
+  }
+
+  // enemy_action
+  b.activeSlotIndex = null;
+  b.enemy.shield = 0; // 先清敌人护体
+
+  const intent = b.enemy.intents[b.enemy.intentIndex];
+  b.enemy.intentIndex = (b.enemy.intentIndex + 1) % b.enemy.intents.length;
+
+  let dianxueTier: 0 | 1 | 2 = 0;
+  if (b.enemy.dianxueLayers.length > 0) {
+    dianxueTier = b.enemy.dianxueLayers.shift()!;
+  }
+
+  if (dianxueTier === 1) {
+    events.push({
+      type: 'enemy_skip',
+      text: `${b.enemy.name}穴道受制，跳过本次行动！`,
+      floatTarget: 'enemy',
+      floatText: '点穴跳过',
+      floatKind: 'status'
+    });
+    b.phase = 'turn_start';
+    return { nextState: b, nextRngState: rng.getState(), events };
+  }
+
+  const weak = dianxueTier === 2;
+  const weakNote = weak ? '（点穴弱化）' : '';
+
+  switch (intent.type) {
+    case 'attack': {
+      const base = intent.value + b.enemy.alertBoost;
+      let mult = 1;
+      let chargeNote = '';
+      if (b.enemy.chargeMult > 0) {
+        mult = weak ? Math.min(b.enemy.chargeMult, 1.5) : b.enemy.chargeMult;
+        chargeNote = `·蓄力×${mult}`;
+        b.enemy.chargeMult = 0;
+      } else if (weak) {
+        mult = 0.5;
+      }
+      const dmg = Math.round(base * mult);
+      const shieldAbs = Math.min(b.player.shield, dmg);
+      b.player.shield -= shieldAbs;
+      const hpDmg = dmg - shieldAbs;
+      b.player.hp = Math.max(0, b.player.hp - hpDmg);
+      events.push({
+        type: 'enemy_action',
+        text: `${b.enemy.name}攻击造成 ${dmg} 伤害${chargeNote}${weakNote}${shieldAbs > 0 ? `（护体抵消 ${shieldAbs}）` : ''}`,
+        floatTarget: 'player',
+        floatText: `-${dmg}`,
+        floatKind: 'dmg'
+      });
+      break;
+    }
+
+    case 'defend': {
+      const gain = weak ? Math.round(intent.value * 0.5) : intent.value;
+      b.enemy.shield += gain;
+      events.push({
+        type: 'enemy_action',
+        text: `${b.enemy.name}运功防御，获得 ${gain} 点护体${weakNote}`,
+        floatTarget: 'enemy',
+        floatText: `+${gain} 护体`,
+        floatKind: 'shield'
+      });
+      break;
+    }
+
+    case 'charge': {
+      b.enemy.chargeMult = weak ? 1.5 : 2;
+      events.push({
+        type: 'enemy_action',
+        text: `${b.enemy.name}蓄力凝势（下次攻击 ×${b.enemy.chargeMult}）${weakNote}`,
+        floatTarget: 'enemy',
+        floatText: `蓄力×${b.enemy.chargeMult}`,
+        floatKind: 'warn'
+      });
+      break;
+    }
+
+    case 'drain': {
+      const loss = weak ? Math.round(intent.value * 0.5) : intent.value;
+      const actual = Math.min(b.player.qi, loss);
+      b.player.qi = Math.max(0, b.player.qi - loss);
+      events.push({
+        type: 'enemy_action',
+        text: `${b.enemy.name}施展散功，主角内力 -${actual}${weakNote}`,
+        floatTarget: 'player',
+        floatText: `-${actual} 内力`,
+        floatKind: 'warn'
+      });
+      break;
+    }
+  }
+
+  if (b.player.hp <= 0) {
+    b.phase = 'defeat';
+    b.defeatReason = '气血归零，力战不敌';
+    events.push({
+      type: 'defeat',
+      text: `气血耗尽，败于 ${b.enemy.name} 之手……`,
+      floatTarget: 'banner',
+      floatText: '战 败',
+      floatKind: 'warn'
+    });
+  } else {
+    b.phase = 'turn_start';
+  }
+
+  return { nextState: b, nextRngState: rng.getState(), events };
+}
+
+export function formatIntent(
+  intent: BattleEnemyState['intents'][number],
+  alertBoost: number,
+  chargeMult: 0 | 1.5 | 2
+): string {
+  switch (intent.type) {
+    case 'attack': {
+      const base = intent.value + alertBoost;
+      if (chargeMult > 0) {
+        return `⚔️ 攻击 ${Math.round(base * chargeMult)}（含蓄力×${chargeMult}）`;
+      }
+      return `⚔️ 攻击 ${base}${alertBoost > 0 ? `(警觉+${alertBoost})` : ''}`;
+    }
+    case 'defend':
+      return `🛡️ 防御 +${intent.value} 护体`;
+    case 'charge':
+      return `🔥 蓄力（下次攻击×2）`;
+    case 'drain':
+      return `💧 削内力 -${intent.value}`;
+  }
+}
+
+export function describeComboDisplay(comboId: string, discoveredCombos: string[]) {
+  const c = COMBO_MAP[comboId];
+  const known = discoveredCombos.includes(comboId);
+  return {
+    known,
+    name: known ? c.name : '？？？',
+    desc: known ? c.desc : '尚未在实战中悟出，待战斗触发后显露真容。',
+    hint: c.hint
+  };
+}
+5. src/styles.css
+CSS
+* {
+  box-sizing: border-box;
+}
+
+:root {
+  --bg: #141210;
+  --panel: #1f1b18;
+  --panel-alt: #29231f;
+  --border: #443a31;
+  --text: #efe7da;
+  --muted: #a6998a;
+  --accent: #d97706;
+  --crimson: #dc2626;
+  --jade: #10b981;
+  --qi: #38bdf8;
+  --shield: #94a3b8;
+  --gold: #fbbf24;
+  --rarity1: #78716c;
+  --rarity2: #38bdf8;
+  --rarity3: #f59e0b;
+}
+
+body {
+  margin: 0;
+  background: radial-gradient(circle at top, #241f1a 0%, #110f0d 75%);
+  color: var(--text);
+  font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", "Source Han Sans SC", sans-serif;
+  min-height: 100vh;
+}
+
+button {
+  font-family: inherit;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  background: #2c2520;
+  color: var(--text);
+  padding: 8px 14px;
+  border-radius: 6px;
+  font-size: 14px;
+  transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+button:hover:not(:disabled) {
+  background: #3a3029;
+  border-color: #7c6855;
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+button.primary {
+  background: linear-gradient(180deg, #b45309, #92400e);
+  border-color: #f59e0b;
+  color: #fffbeb;
+  font-weight: 600;
+}
+
+button.primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, #d97706, #b45309);
+}
+
+button.danger {
+  background: #451a1a;
+  border-color: #991b1b;
+  color: #fecaca;
+}
+
+button.active-pill {
+  background: #78350f;
+  border-color: #fbbf24;
+  color: #fef3c7;
+}
+
+input[type="text"] {
+  font-family: inherit;
+  background: #14110f;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 14px;
+}
+
+.app-shell {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 16px;
+}
+
+/* Top HUD */
+.hud-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 16px;
+  margin-bottom: 16px;
+}
+
+.hud-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 14px;
+}
+
+.hud-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--panel-alt);
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid #352d26;
+}
+
+/* Title Screen */
+.title-card {
+  max-width: 540px;
+  margin: 60px auto;
+  background: var(--panel);
+  border: 1px solid #57493d;
+  border-radius: 14px;
+  padding: 36px 28px;
+  text-align: center;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.5);
+}
+
+.title-logo {
+  font-size: 42px;
+  font-weight: 800;
+  letter-spacing: 6px;
+  margin: 0 0 8px;
+  color: #fef3c7;
+}
+
+.title-sub {
+  color: var(--muted);
+  margin: 0 0 28px;
+  font-size: 15px;
+}
+
+.seed-row {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  margin-bottom: 20px;
+}
+
+/* Map Screen */
+.map-track {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+  gap: 10px;
+  margin: 18px 0;
+}
+
+.node-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 10px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: center;
+  position: relative;
+}
+
+.node-card.done {
+  opacity: 0.65;
+  border-color: #166534;
+  background: #14221a;
+}
+
+.node-card.current {
+  border-color: #fbbf24;
+  background: #2b2116;
+  box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.2);
+}
+
+.node-card.locked {
+  opacity: 0.5;
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  margin-bottom: 14px;
+}
+
+.panel h3 {
+  margin: 0 0 12px;
+  font-size: 16px;
+  color: #fde68a;
+}
+
+/* Prep Screen */
+.prep-grid {
+  display: grid;
+  grid-template-columns: 1.1fr 1.2fr;
+  gap: 16px;
+}
+
+@media (max-width: 820px) {
+  .prep-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.manual-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(205px, 1fr));
+  gap: 10px;
+}
+
+.manual-card {
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-left-width: 4px;
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  user-select: none;
+}
+
+.manual-card.rarity-1 { border-left-color: var(--rarity1); }
+.manual-card.rarity-2 { border-left-color: var(--rarity2); }
+.manual-card.rarity-3 { border-left-color: var(--rarity3); }
+.manual-card.equipped { outline: 1px solid rgba(251, 191, 36, 0.4); }
+.manual-card.selected-fuse { outline: 2px solid #10b981; background: #182922; }
+
+.manual-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.badge {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #171411;
+  border: 1px solid #3f362e;
+  color: var(--muted);
+}
+
+.badge.heavy { border-color: #dc2626; color: #fca5a5; }
+.badge.lv { border-color: #f59e0b; color: #fde68a; }
+.badge.phase-opener { color: #86efac; }
+.badge.phase-link { color: #7dd3fc; }
+.badge.phase-finisher { color: #fda4af; }
+.badge.phase-art { color: #d8b4fe; }
+
+.slots-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.slot-row {
+  border: 1px dashed #57493d;
+  background: #181411;
+  border-radius: 8px;
+  padding: 10px;
+  min-height: 62px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.slot-row.filled {
+  border-style: solid;
+  background: var(--panel-alt);
+}
+
+.slot-row.drag-over {
+  border-color: #fbbf24;
+  background: #2f2519;
+}
+
+/* Battle Screen */
+.arena {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+
+@media (max-width: 720px) {
+  .arena {
+    grid-template-columns: 1fr;
+  }
+}
+
+.fighter-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  position: relative;
+  overflow: visible;
+}
+
+.fighter-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.bar-wrap {
+  height: 16px;
+  background: #120f0d;
+  border-radius: 999px;
+  border: 1px solid #3a3129;
+  overflow: hidden;
+  position: relative;
+  margin-bottom: 8px;
+}
+
+.bar-fill-hp {
+  height: 100%;
+  background: linear-gradient(90deg, #991b1b, #ef4444);
+  transition: width 0.25s ease;
+}
+
+.bar-fill-qi {
+  height: 100%;
+  background: linear-gradient(90deg, #0369a1, #38bdf8);
+  transition: width 0.25s ease;
+}
+
+.status-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.tag {
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #2b241e;
+  border: 1px solid #4d4136;
+}
+
+.tag.shield { border-color: #94a3b8; color: #e2e8f0; }
+.tag.combo { border-color: #f59e0b; color: #fde68a; }
+.tag.focus { border-color: #38bdf8; color: #bae6fd; }
+.tag.poxian { border-color: #f97316; color: #fed7aa; }
+.tag.dianxue { border-color: #c084fc; color: #e9d5ff; }
+.tag.closed { border-color: #ef4444; color: #fecaca; }
+.tag.intent { border-color: #fb7185; color: #ffe4e6; font-weight: 600; }
+
+.battle-slots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.battle-slot {
+  flex: 1 1 130px;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+
+.battle-slot.active {
+  border-color: #fbbf24;
+  box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.35);
+  background: #332719;
+}
+
+.battle-slot.empty {
+  opacity: 0.45;
+  border-style: dashed;
+}
+
+.controls-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.log-box {
+  background: #120f0d;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  height: 200px;
+  overflow-y: auto;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.log-line {
+  border-bottom: 1px solid #1e1915;
+  padding: 2px 0;
+}
+
+.log-line.combo_trigger { color: #fbbf24; font-weight: 700; }
+.log-line.fizzle, .log-line.defeat, .log-line.dianxue_closed, .log-line.dianxue_resist { color: #f87171; }
+.log-line.victory, .log-line.execute { color: #34d399; font-weight: 700; }
+.log-line.turn_start { color: #93c5fd; }
+
+/* Floating text */
+.float-layer {
+  position: absolute;
+  top: 10px;
+  right: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  pointer-events: none;
+  z-index: 20;
+}
+
+.float-pop {
+  font-weight: 800;
+  font-size: 16px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(15, 12, 10, 0.85);
+  animation: floatUp 1.1s ease-out forwards;
+}
+
+.float-pop.dmg { color: #fca5a5; }
+.float-pop.crit { color: #fbbf24; font-size: 19px; }
+.float-pop.heal { color: #34d399; }
+.float-pop.shield { color: #cbd5e1; }
+.float-pop.qi { color: #7dd3fc; }
+.float-pop.status { color: #d8b4fe; }
+.float-pop.combo { color: #fde047; font-size: 18px; }
+.float-pop.warn { color: #f87171; }
+
+@keyframes floatUp {
+  0% { opacity: 0; transform: translateY(8px) scale(0.95); }
+  15% { opacity: 1; transform: translateY(0) scale(1.04); }
+  100% { opacity: 0; transform: translateY(-22px) scale(1); }
+}
+
+.banner-pop {
+  text-align: center;
+  padding: 8px 14px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: linear-gradient(90deg, rgba(180, 83, 9, 0.25), rgba(245, 158, 11, 0.35), rgba(180, 83, 9, 0.25));
+  border: 1px solid #f59e0b;
+  color: #fef3c7;
+  font-weight: 700;
+  font-size: 16px;
+}
+
+/* Draft Cards */
+.draft-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 14px;
+  margin: 16px 0;
+}
+
+.draft-card {
+  background: var(--panel-alt);
+  border: 2px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.draft-card.rarity-1 { border-color: var(--rarity1); }
+.draft-card.rarity-2 { border-color: var(--rarity2); }
+.draft-card.rarity-3 { border-color: var(--rarity3); }
+.draft-card.locked-card { box-shadow: 0 0 0 2px #fbbf24; }
+
+.alert-banner {
+  background: #451a1a;
+  border: 1px solid #ef4444;
+  color: #fecaca;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+6. src/App.tsx
+TypeScript
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { COMBO_MAP, DATA, ENEMY_EMOJI, MANUAL_MAP, STYLE_EMOJI } from './data';
+import {
+  FORGET_REFUND,
+  LOCK_COST,
+  MAX_LIBRARY_SIZE,
+  MAX_SLOTS_SIZE,
+  SKIP_BONUS,
+  createBattleState,
+  createInitialRun,
+  describeComboDisplay,
+  forgetManual,
+  formatIntent,
+  fuseManuals,
+  getRerollCost,
+  getVisibleRumors,
+  previewSequenceCombos,
+  rerollDraftCards,
+  rollDraftCards,
+  stepBattle
+} from './engine';
+import { generateRandomSeedString } from './rng';
+import type { BattleEvent, BattleState, ManualInstance, RunState } from './types';
+
+type SpeedKey = 'slow' | 'medium' | 'fast';
+const SPEED_MS: Record<SpeedKey, number> = {
+  slow: 1250,
+  medium: 650,
+  fast: 260
+};
+
+interface FloatingItem {
+  id: number;
+  text: string;
+  kind: NonNullable<BattleEvent['floatKind']>;
+}
+
+export default function App() {
+  const [seedInput, setSeedInput] = useState<string>(() => generateRandomSeedString());
+  const [run, setRun] = useState<RunState | null>(null);
+
+  // Prep screen states
+  const [fusePickUid, setFusePickUid] = useState<string | null>(null);
+  const [dragPayload, setDragPayload] = useState<
+    { from: 'library'; uid: string } | { from: 'slot'; index: number; uid: string } | null
+  >(null);
+  const [dragOverSlot, setDragOverSlot] = useState<number | null>(null);
+  const [restNotice, setRestNotice] = useState<string | null>(null);
+
+  // Battle screen states
+  const [battle, setBattle] = useState<BattleState | null>(null);
+  const [battleLogs, setBattleLogs] = useState<BattleEvent[]>([]);
+  const [speed, setSpeed] = useState<SpeedKey>('medium');
+  const [paused, setPaused] = useState<boolean>(false);
+  const [playerFloats, setPlayerFloats] = useState<FloatingItem[]>([]);
+  const [enemyFloats, setEnemyFloats] = useState<FloatingItem[]>([]);
+  const [bannerText, setBannerText] = useState<string | null>(null);
+  const floatIdRef = useRef(1);
+  const logBoxRef = useRef<HTMLDivElement | null>(null);
+
+  // Auto-scroll combat log
+  useEffect(() => {
+    if (logBoxRef.current) {
+      logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+    }
+  }, [battleLogs]);
+
+  // Auto-advance battle timer
+  useEffect(() => {
+    if (!run || run.screen !== 'battle' || !battle) return;
+    if (paused || battle.phase === 'victory' || battle.phase === 'defeat') return;
+    const timer = window.setTimeout(() => {
+      handleStepBattle();
+    }, SPEED_MS[speed]);
+    return () => window.clearTimeout(timer);
+  });
+
+  function pushFloats(events: BattleEvent[]) {
+    const pNew: FloatingItem[] = [];
+    const eNew: FloatingItem[] = [];
+    let latestBanner: string | null = null;
+    for (const ev of events) {
+      if (!ev.floatText || !ev.floatTarget) continue;
+      const item: FloatingItem = {
+        id: floatIdRef.current++,
+        text: ev.floatText,
+        kind: ev.floatKind ?? 'dmg'
+      };
+      if (ev.floatTarget === 'player') pNew.push(item);
+      else if (ev.floatTarget === 'enemy') eNew.push(item);
+      else if (ev.floatTarget === 'banner') latestBanner = ev.floatText;
+    }
+    if (pNew.length > 0) setPlayerFloats((prev) => [...prev.slice(-4), ...pNew]);
+    if (eNew.length > 0) setEnemyFloats((prev) => [...prev.slice(-4), ...eNew]);
+    if (latestBanner) setBannerText(latestBanner);
+  }
+
+  function handleStartRun() {
+    const newRun = createInitialRun(seedInput);
+    setRun(newRun);
+    setFusePickUid(null);
+    setRestNotice(null);
+  }
+
+  function handleEnterCurrentNode() {
+    if (!run) return;
+    const node = DATA.chapter.nodes[run.nodeIndex];
+    if (!node) return;
+    setFusePickUid(null);
+
+    if (node.kind === 'rest') {
+      const healAmt = Math.floor(run.maxHp * 0.4);
+      const nextHp = Math.min(run.maxHp, run.hp + healAmt);
+      const actual = nextHp - run.hp;
+      setRun({ ...run, hp: nextHp, screen: 'prep' });
+      setRestNotice(`客栈疗伤：回复 ${actual} 点生命（当前 ${nextHp}/${run.maxHp}）。可整顿套路后离开。`);
+    } else {
+      setRestNotice(null);
+      setRun({ ...run, screen: 'prep' });
+    }
+  }
+
+  function handleLeaveRest() {
+    if (!run) return;
+    const completed = [...run.completedNodes];
+    completed[run.nodeIndex] = true;
+    setRun({
+      ...run,
+      completedNodes: completed,
+      nodeIndex: run.nodeIndex + 1,
+      screen: 'map'
+    });
+    setRestNotice(null);
+  }
+
+  function handleStartBattle() {
+    if (!run) return;
+    const initialBattle = createBattleState(run, run.nodeIndex);
+    setBattle(initialBattle);
+    setBattleLogs([]);
+    setPlayerFloats([]);
+    setEnemyFloats([]);
+    setBannerText(null);
+    setPaused(false);
+    // 本场战斗开始后清除敌军警觉标记（已注入 initialBattle.enemy.alertBoost）
+    setRun({
+      ...run,
+      enemyAlert: false,
+      screen: 'battle'
+    });
+  }
+
+  function handleStepBattle() {
+    if (!run || !battle) return;
+    if (battle.phase === 'victory' || battle.phase === 'defeat') return;
+    const { nextState, nextRngState, events } = stepBattle(
+      battle,
+      run.rngState,
+      run.discoveredCombos
+    );
+    setBattle(nextState);
+    if (events.length > 0) {
+      setBattleLogs((prev) => [...prev, ...events]);
+      pushFloats(events);
+    }
+    // 同步 RNG 与新悟出绝学
+    const mergedDiscovered = Array.from(
+      new Set([...run.discoveredCombos, ...nextState.newlyDiscoveredCombos])
+    );
+    setRun((prev) =>
+      prev
+        ? {
+            ...prev,
+            rngState: nextRngState,
+            discoveredCombos: mergedDiscovered
+          }
+        : prev
+    );
+  }
+
+  function handleSkipBattle() {
+    if (!run || !battle) return;
+    let curBattle = battle;
+    let curRng = run.rngState;
+    const allEvents: BattleEvent[] = [];
+    const discovered = new Set(run.discoveredCombos);
+
+    let guard = 0;
+    while (curBattle.phase !== 'victory' && curBattle.phase !== 'defeat' && guard < 500) {
+      guard += 1;
+      const res = stepBattle(curBattle, curRng, Array.from(discovered));
+      curBattle = res.nextState;
+      curRng = res.nextRngState;
+      for (const c of curBattle.newlyDiscoveredCombos) discovered.add(c);
+      allEvents.push(...res.events);
+    }
+
+    setBattle(curBattle);
+    setBattleLogs((prev) => [...prev, ...allEvents]);
+    setBannerText(curBattle.phase === 'victory' ? '胜 利' : '战 败');
+    setRun({
+      ...run,
+      rngState: curRng,
+      discoveredCombos: Array.from(discovered)
+    });
+  }
+
+  function handleBattleContinueAfterWin() {
+    if (!run || !battle || battle.phase !== 'victory') return;
+    const node = DATA.chapter.nodes[run.nodeIndex];
+    const reward = DATA.chapter.rewards[battle.rewardKind];
+    const completed = [...run.completedNodes];
+    completed[run.nodeIndex] = true;
+
+    const newSlotsCount =
+      battle.rewardKind === 'boss'
+        ? Math.min(MAX_SLOTS_SIZE, run.slotsCount + DATA.chapter.rewards.boss.slot)
+        : run.slotsCount;
+    const newSlots = [...run.slots];
+    while (newSlots.length < newSlotsCount) newSlots.push(null);
+
+    const { cards, nextRngState } = rollDraftCards(
+      reward.rarity_bonus,
+      run.lockedCardId,
+      run.rngState
+    );
+
+    setRun({
+      ...run,
+      rngState: nextRngState,
+      hp: Math.max(1, battle.player.hp),
+      gold: run.gold + reward.gold,
+      wins: run.wins + 1,
+      slotsCount: newSlotsCount,
+      slots: newSlots,
+      completedNodes: completed,
+      draftCards: cards,
+      draftRerolls: 0,
+      draftRewardKind: battle.rewardKind,
+      lastVictoryNodeKind: node.kind,
+      screen: 'draft'
+    });
+    setBattle(null);
+  }
+
+  function handleReturnToTitleKeepSeed() {
+    if (run) setSeedInput(run.seed);
+    setRun(null);
+    setBattle(null);
+    setBattleLogs([]);
+  }
+
+  // ---- Prep & Library actions ----
+  function equipManualToSlot(uid: string, targetSlot: number) {
+    if (!run) return;
+    const nextSlots = [...run.slots];
+    const existingSlot = nextSlots.indexOf(uid);
+    if (existingSlot === targetSlot) return;
+    const displaced = nextSlots[targetSlot];
+    nextSlots[targetSlot] = uid;
+    if (existingSlot !== -1) {
+      nextSlots[existingSlot] = displaced;
+    }
+    setRun({ ...run, slots: nextSlots });
+  }
+
+  function swapSlots(idxA: number, idxB: number) {
+    if (!run || idxA === idxB) return;
+    const nextSlots = [...run.slots];
+    const tmp = nextSlots[idxA];
+    nextSlots[idxA] = nextSlots[idxB];
+    nextSlots[idxB] = tmp;
+    setRun({ ...run, slots: nextSlots });
+  }
+
+  function unequipSlot(idx: number) {
+    if (!run) return;
+    const nextSlots = [...run.slots];
+    nextSlots[idx] = null;
+    setRun({ ...run, slots: nextSlots });
+  }
+
+  function quickEquip(uid: string) {
+    if (!run) return;
+    if (run.slots.includes(uid)) return;
+    const emptyIdx = run.slots.findIndex((s) => s === null);
+    if (emptyIdx !== -1) {
+      equipManualToSlot(uid, emptyIdx);
+    }
+  }
+
+  function handleFuseClick(uid: string) {
+    if (!run) return;
+    if (!fusePickUid) {
+      setFusePickUid(uid);
+      return;
+    }
+    if (fusePickUid === uid) {
+      setFusePickUid(null);
+      return;
+    }
+    const fused = fuseManuals(run, fusePickUid, uid);
+    if (fused) {
+      setRun(fused);
+      setFusePickUid(null);
+    } else {
+      setFusePickUid(uid);
+    }
+  }
+
+  function handleForget(uid: string) {
+    if (!run) return;
+    if (fusePickUid === uid) setFusePickUid(null);
+    setRun(forgetManual(run, uid));
+  }
+
+  // ---- Draft actions ----
+  function handlePickDraftCard(cardId: string) {
+    if (!run) return;
+    if (run.library.length >= MAX_LIBRARY_SIZE) return;
+    const newInst: ManualInstance = {
+      uid: `m_${run.nextUid}`,
+      id: cardId,
+      level: 1
+    };
+    const nextSlots = [...run.slots];
+    const emptyIdx = nextSlots.findIndex((s) => s === null);
+    if (emptyIdx !== -1) {
+      nextSlots[emptyIdx] = newInst.uid;
+    }
+    const isBoss = run.lastVictoryNodeKind === 'boss';
+    setRun({
+      ...run,
+      library: [...run.library, newInst],
+      slots: nextSlots,
+      nextUid: run.nextUid + 1,
+      lockedCardId: run.lockedCardId === cardId ? null : run.lockedCardId,
+      nodeIndex: isBoss ? run.nodeIndex : run.nodeIndex + 1,
+      screen: isBoss ? 'victory' : 'map'
+    });
+  }
+
+  function handleSkipDraft() {
+    if (!run) return;
+    const isBoss = run.lastVictoryNodeKind === 'boss';
+    setRun({
+      ...run,
+      gold: run.gold + SKIP_BONUS,
+      nodeIndex: isBoss ? run.nodeIndex : run.nodeIndex + 1,
+      screen: isBoss ? 'victory' : 'map'
+    });
+  }
+
+  function handleRerollDraft() {
+    if (!run) return;
+    const cost = getRerollCost(run.wins, run.draftRerolls);
+    if (run.gold < cost) return;
+    const reward = DATA.chapter.rewards[run.draftRewardKind];
+    const { cards, nextRngState } = rerollDraftCards(
+      run.draftCards,
+      reward.rarity_bonus,
+      run.rngState
+    );
+    const nextRerolls = run.draftRerolls + 1;
+    setRun({
+      ...run,
+      gold: run.gold - cost,
+      rngState: nextRngState,
+      draftCards: cards,
+      draftRerolls: nextRerolls,
+      enemyAlert: run.enemyAlert || nextRerolls >= 2
+    });
+  }
+
+  function handleToggleLockDraftCard(cardId: string) {
+    if (!run) return;
+    // 取消锁免费
+    if (run.lockedCardId === cardId) {
+      setRun({
+        ...run,
+        lockedCardId: null,
+        draftCards: run.draftCards.map((c) => ({ ...c, locked: false }))
+      });
+      return;
+    }
+    if (run.gold < LOCK_COST) return;
+    setRun({
+      ...run,
+      gold: run.gold - LOCK_COST,
+      lockedCardId: cardId,
+      draftCards: run.draftCards.map((c) => ({
+        ...c,
+        locked: c.id === cardId
+      }))
+    });
+  }
+
+  // Derived data for Prep
+  const prepPreviewCombos = useMemo(() => {
+    if (!run) return [];
+    return previewSequenceCombos(run.slots, run.library);
+  }, [run]);
+
+  const rumors = useMemo(() => {
+    if (!run) return [];
+    return getVisibleRumors(run.library);
+  }, [run]);
+
+  // 1. 标题页
+  if (!run) {
+    return (
+      <div className="app-shell">
+        <div className="title-card">
+          <h1 className="title-logo">武学套路</h1>
+          <p className="title-sub">排秘籍顺序，打出连招与绝学</p>
+          <div className="seed-row">
+            <input
+              type="text"
+              value={seedInput}
+              onChange={(e) => setSeedInput(e.target.value)}
+              placeholder="输入种子"
+              aria-label="随机种子"
+            />
+            <button onClick={() => setSeedInput(generateRandomSeedString())}>
+              随机种子
+            </button>
+          </div>
+          <button className="primary" style={{ width: '100%', padding: '12px' }} onClick={handleStartRun}>
+            踏入风陵渡（开始）
+          </button>
+          <p style={{ marginTop: 18, fontSize: 12, color: 'var(--muted)' }}>
+            确定性种子 RNG · 纯单机一章试玩 · 第 1 章：风陵渡（8 节点）
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  const libMap = new Map(run.library.map((m) => [m.uid, m]));
+  const currentNode = DATA.chapter.nodes[run.nodeIndex];
+
+  const TopHud = (
+    <div className="hud-bar">
+      <div className="hud-stats">
+        <span className="hud-pill">🗺️ {DATA.chapter.name} ({Math.min(run.nodeIndex + 1, 8)}/8)</span>
+        <span className="hud-pill">❤️ 生命 {run.hp}/{run.maxHp}</span>
+        <span className="hud-pill">💧 内力上限 {run.maxQi}</span>
+        <span className="hud-pill">🪙 银两 {run.gold}</span>
+        <span className="hud-pill">📜 招式槽 {run.slotsCount}</span>
+        <span className="hud-pill">✨ 已悟绝学 {run.discoveredCombos.length}/{DATA.combos.length}</span>
+      </div>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: 'var(--muted)' }}>
+        <span>种子: {run.seed}</span>
+        <button onClick={handleReturnToTitleKeepSeed} style={{ padding: '4px 10px', fontSize: 12 }}>
+          重开
+        </button>
+      </div>
+    </div>
+  );
+
+  // 2. 关卡地图
+  if (run.screen === 'map') {
+    return (
+      <div className="app-shell">
+        {TopHud}
+        {run.enemyAlert && (
+          <div className="alert-banner">
+            ⚠️ 敌军警觉：上一场抽卡重抽次数 ≥ 2，下一场战斗敌人所有攻击意图伤害 +2！
+          </div>
+        )}
+        <div className="panel">
+          <h3>第一章 · {DATA.chapter.name}</h3>
+          <div className="map-track">
+            {DATA.chapter.nodes.map((node, idx) => {
+              const isDone = run.completedNodes[idx];
+              const isCur = idx === run.nodeIndex;
+              const statusCls = isDone ? 'done' : isCur ? 'current' : 'locked';
+              const enemy = node.enemy ? DATA.enemies[node.enemy] : null;
+              const icon = node.kind === 'rest' ? '🏮' : node.enemy ? ENEMY_EMOJI[node.enemy] : '⚔️';
+              const kindLabel =
+                node.kind === 'rest'
+                  ? '客栈'
+                  : node.kind === 'elite'
+                  ? '精英'
+                  : node.kind === 'boss'
+                  ? '首领'
+                  : '战斗';
+              return (
+                <div key={idx} className={`node-card ${statusCls}`}>
+                  <div style={{ fontSize: 11, color: 'var(--muted)' }}>第 {idx + 1} 站 · {kindLabel}</div>
+                  <div style={{ fontSize: 28 }}>{icon}</div>
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>
+                    {enemy ? enemy.name : '风陵客栈'}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                    {enemy ? `HP ${enemy.hp}` : '回复 40% 生命'}
+                  </div>
+                  {isDone && <span className="badge">已完成</span>}
+                  {isCur && (
+                    <button className="primary" style={{ marginTop: 4, width: '100%' }} onClick={handleEnterCurrentNode}>
+                      前往
+                    </button>
+                  )}
+                  {!isDone && !isCur && <span className="badge">未到达</span>}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="panel">
+          <h3>江湖传闻与已悟绝学</h3>
+          {run.discoveredCombos.length > 0 && (
+            <div style={{ marginBottom: 12 }}>
+              <div style={{ fontSize: 13, color: '#fde68a', marginBottom: 6 }}>已悟绝学：</div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {run.discoveredCombos.map((cid) => {
+                  const c = COMBO_MAP[cid];
+                  return (
+                    <div key={cid} className="tag combo" style={{ borderRadius: 8, padding: '6px 10px' }}>
+                      <strong>【{c.name}】</strong> {c.desc}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          <div style={{ fontSize: 13, color: 'var(--muted)', marginBottom: 6 }}>江湖传闻（持有配方 ≥ 2 本秘籍显现）：</div>
+          {rumors.length === 0 ? (
+            <div style={{ fontSize: 13, color: 'var(--muted)' }}>暂无传闻。</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {rumors.map((c) => (
+                <div key={c.id} className="tag" style={{ borderRadius: 8, padding: '6px 10px' }}>
+                  📜 {c.hint}
+                  {run.discoveredCombos.includes(c.id) ? `（已悟：${c.name}）` : ''}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // 3. 套路编排（战斗前 / 客栈）
+  if (run.screen === 'prep') {
+    const isRest = currentNode?.kind === 'rest';
+    const nextEnemyKey = currentNode?.enemy;
+    const nextEnemy = nextEnemyKey ? DATA.enemies[nextEnemyKey] : null;
+    const alertBonus = run.enemyAlert ? 2 : 0;
+
+    // Group duplicates to show fuse hints
+    const idCounts: Record<string, number> = {};
+    for (const m of run.library) idCounts[m.id] = (idCounts[m.id] ?? 0) + 1;
+    const meterCombo = DATA.combos.find((c) => c.type === 'meter')!;
+    const meterDisplay = describeComboDisplay(meterCombo.id, run.discoveredCombos);
+
+    return (
+      <div className="app-shell">
+        {TopHud}
+        {restNotice && (
+          <div className="banner-pop" style={{ borderColor: '#10b981', color: '#a7f3d0' }}>
+            🏮 {restNotice}
+          </div>
+        )}
+        {!isRest && run.enemyAlert && (
+          <div className="alert-banner">
+            ⚠️ 敌军警觉生效中：本场敌人所有攻击意图伤害 +2！
+          </div>
+        )}
+
+        <div className="prep-grid">
+          {/* 左侧：藏经阁 */}
+          <div className="panel">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>藏经阁（{run.library.length}/{MAX_LIBRARY_SIZE}）</h3>
+              {fusePickUid && (
+                <span style={{ fontSize: 12, color: '#34d399' }}>
+                  已选融合源，请点另一本同名秘籍（再点取消）
+                </span>
+              )}
+            </div>
+            <p style={{ fontSize: 12, color: 'var(--muted)', marginTop: 0 }}>
+              拖拽秘籍到右侧招式槽，或点击「上阵」。同名两本可点击「融合」升阶（上限 Lv.3）；「遗忘」+{FORGET_REFUND} 银两。
+            </p>
+            <div className="manual-grid">
+              {run.library.map((inst) => {
+                const def = MANUAL_MAP[inst.id];
+                const equippedIdx = run.slots.indexOf(inst.uid);
+                const isEquipped = equippedIdx !== -1;
+                const canFuse =
+                  (idCounts[inst.id] ?? 0) >= 2 &&
+                  inst.level < 3 &&
+                  run.library.some(
+                    (other) => other.uid !== inst.uid && other.id === inst.id && Math.max(other.level, inst.level) < 3
+                  );
+                const isFuseSelected = fusePickUid === inst.uid;
+                return (
+                  <div
+                    key={inst.uid}
+                    draggable
+                    onDragStart={() => setDragPayload({ from: 'library', uid: inst.uid })}
+                    onDragEnd={() => {
+                      setDragPayload(null);
+                      setDragOverSlot(null);
+                    }}
+                    className={`manual-card rarity-${def.rarity} ${isEquipped ? 'equipped' : ''} ${
+                      isFuseSelected ? 'selected-fuse' : ''
+                    }`}
+                  >
+                    <div className="manual-head">
+                      <span>
+                        {STYLE_EMOJI[def.style]} {def.name}
+                      </span>
+                      <span className="badge">费 {def.cost}</span>
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                      <span className={`badge phase-${def.phase}`}>{DATA.labels.phase[def.phase]}</span>
+                      <span className="badge">{DATA.labels.rarity[String(def.rarity)]}</span>
+                      <span className="badge lv">Lv.{inst.level}</span>
+                      {def.heavy && <span className="badge heavy">重击</span>}
+                      {isEquipped && <span className="badge">槽{equippedIdx + 1}</span>}
+                    </div>
+                    <div style={{ fontSize: 12, color: '#d6cbbd', minHeight: 34 }}>{def.desc}</div>
+                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                      {!isEquipped ? (
+                        <button
+                          style={{ padding: '4px 8px', fontSize: 12 }}
+                          disabled={!run.slots.includes(null)}
+                          onClick={() => quickEquip(inst.uid)}
+                        >
+                          上阵
+                        </button>
+                      ) : (
+                        <button
+                          style={{ padding: '4px 8px', fontSize: 12 }}
+                          onClick={() => unequipSlot(equippedIdx)}
+                        >
+                          卸下
+                        </button>
+                      )}
+                      {canFuse && (
+                        <button
+                          style={{ padding: '4px 8px', fontSize: 12, borderColor: '#10b981' }}
+                          onClick={() => handleFuseClick(inst.uid)}
+                        >
+                          {isFuseSelected ? '取消融合' : '融合'}
+                        </button>
+                      )}
+                      <button
+                        className="danger"
+                        style={{ padding: '4px 8px', fontSize: 12 }}
+                        onClick={() => handleForget(inst.uid)}
+                      >
+                        遗忘(+{FORGET_REFUND})
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 右侧：招式槽 + 绝学预览 + 敌人情报 */}
+          <div>
+            <div className="panel">
+              <h3>招式槽（1 → {run.slotsCount} 依次出招，可拖拽排序）</h3>
+              <div
+                className="slots-list"
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={() => {
+                  // drop outside specific slot ignored
+                }}
+              >
+                {run.slots.map((uid, idx) => {
+                  const inst = uid ? libMap.get(uid) : null;
+                  const def = inst ? MANUAL_MAP[inst.id] : null;
+                  return (
+                    <div
+                      key={idx}
+                      draggable={!!inst}
+                      onDragStart={() => {
+                        if (inst) setDragPayload({ from: 'slot', index: idx, uid: inst.uid });
+                      }}
+                      onDragEnd={() => {
+                        setDragPayload(null);
+                        setDragOverSlot(null);
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setDragOverSlot(idx);
+                      }}
+                      onDragLeave={() => setDragOverSlot(null)}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        setDragOverSlot(null);
+                        if (!dragPayload) return;
+                        if (dragPayload.from === 'library') {
+                          equipManualToSlot(dragPayload.uid, idx);
+                        } else if (dragPayload.from === 'slot') {
+                          swapSlots(dragPayload.index, idx);
+                        }
+                        setDragPayload(null);
+                      }}
+                      className={`slot-row ${inst ? 'filled' : ''} ${dragOverSlot === idx ? 'drag-over' : ''}`}
+                    >
+                      {inst && def ? (
+                        <>
+                          <div>
+                            <div style={{ fontWeight: 700, fontSize: 14 }}>
+                              {idx + 1}. {STYLE_EMOJI[def.style]} {def.name}{' '}
+                              <span className="badge lv">Lv.{inst.level}</span>{' '}
+                              <span className={`badge phase-${def.phase}`}>{DATA.labels.phase[def.phase]}</span>{' '}
+                              <span className="badge">费 {def.cost}</span>
+                            </div>
+                            <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 3 }}>{def.desc}</div>
+                          </div>
+                          <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                            <button
+                              style={{ padding: '4px 7px', fontSize: 12 }}
+                              disabled={idx === 0}
+                              onClick={() => swapSlots(idx, idx - 1)}
+                            >
+                              ▲
+                            </button>
+                            <button
+                              style={{ padding: '4px 7px', fontSize: 12 }}
+                              disabled={idx === run.slots.length - 1}
+                              onClick={() => swapSlots(idx, idx + 1)}
+                            >
+                              ▼
+                            </button>
+                            <button
+                              style={{ padding: '4px 8px', fontSize: 12 }}
+                              onClick={() => unequipSlot(idx)}
+                            >
+                              卸下
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <span style={{ fontSize: 13, color: 'var(--muted)' }}>
+                          {idx + 1}. 空槽（战斗中跳过，可拖入秘籍）
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="panel">
+              <h3>绝学实时预览</h3>
+              <div style={{ marginBottom: 10 }}>
+                <div style={{ fontSize: 13, color: '#fde68a', marginBottom: 6 }}>
+                  当前套路可触发的顺序绝学：
+                </div>
+                {prepPreviewCombos.length === 0 ? (
+                  <div style={{ fontSize: 13, color: 'var(--muted)' }}>当前排列未构成顺序绝学。</div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {prepPreviewCombos.map((c) => {
+                      const info = describeComboDisplay(c.id, run.discoveredCombos);
+                      return (
+                        <div key={c.id} className="tag combo" style={{ borderRadius: 8, padding: '8px 10px' }}>
+                          <div><strong>★ {info.name}</strong></div>
+                          <div style={{ fontSize: 12, marginTop: 2 }}>{info.desc}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div style={{ borderTop: '1px solid var(--border)', paddingTop: 10 }}>
+                <div style={{ fontSize: 13, color: '#7dd3fc', marginBottom: 4 }}>
+                  蓄势绝学：{meterDisplay.name}（战斗外累计：0）
+                </div>
+                {meterCombo.type === 'meter' && (
+                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                    {Object.entries(meterCombo.quotas).map(([id, req]) => (
+                      <span key={id} style={{ marginRight: 12 }}>
+                        {MANUAL_MAP[id].name} 0/{req}
+                      </span>
+                    ))}
+                    <span>→ 释放：{MANUAL_MAP[meterCombo.release].name}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {nextEnemy && nextEnemyKey ? (
+              <div className="panel">
+                <h3>下战对手：{ENEMY_EMOJI[nextEnemyKey]} {nextEnemy.name}</h3>
+                <div style={{ fontSize: 14, marginBottom: 8 }}>
+                  生命：<strong>{nextEnemy.hp}</strong>
+                  {nextEnemy.boss && <span className="badge heavy" style={{ marginLeft: 8 }}>首领 · 30% 点穴抵抗</span>}
+                  {nextEnemy.elite && <span className="badge lv" style={{ marginLeft: 8 }}>精英</span>}
+                </div>
+                <div style={{ fontSize: 13, color: 'var(--muted)', marginBottom: 12 }}>
+                  意图循环：
+                  {nextEnemy.intents
+                    .map((it) => formatIntent(it, alertBonus, 0))
+                    .join(' → ')}
+                </div>
+                <button className="primary" style={{ width: '100%', padding: '12px' }} onClick={handleStartBattle}>
+                  开战！
+                </button>
+              </div>
+            ) : (
+              <div className="panel">
+                <button className="primary" style={{ width: '100%', padding: '12px' }} onClick={handleLeaveRest}>
+                  离开客栈（返回地图）
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 4. 自动战斗
+  if (run.screen === 'battle' && battle) {
+    const nextIntent = battle.enemy.intents[battle.enemy.intentIndex];
+    const meterCombo = DATA.combos.find((c) => c.type === 'meter')!;
+    const meterDisplay = describeComboDisplay(meterCombo.id, run.discoveredCombos);
+    const meterProg = battle.meterProgress[meterCombo.id] ?? {};
+    const meterFull =
+      meterCombo.type === 'meter' &&
+      Object.entries(meterCombo.quotas).every(([k, req]) => (meterProg[k] ?? 0) >= req);
+
+    return (
+      <div className="app-shell">
+        {TopHud}
+        {bannerText && <div className="banner-pop">{bannerText}</div>}
+
+        <div className="arena">
+          {/* 主角 */}
+          <div className="fighter-card">
+            <div className="float-layer">
+              {playerFloats.map((f) => (
+                <div key={f.id} className={`float-pop ${f.kind}`}>{f.text}</div>
+              ))}
+            </div>
+            <div className="fighter-title">
+              <span>🥋 少侠</span>
+              <span style={{ fontSize: 13, color: 'var(--muted)' }}>第 {battle.turn} / 20 回合</span>
+            </div>
+            <div style={{ fontSize: 13, marginBottom: 4 }}>
+              生命：{battle.player.hp} / {battle.player.maxHp}
+            </div>
+            <div className="bar-wrap">
+              <div
+                className="bar-fill-hp"
+                style={{ width: `${(battle.player.hp / battle.player.maxHp) * 100}%` }}
+              />
+            </div>
+            <div style={{ fontSize: 13, marginBottom: 4 }}>
+              内力：{battle.player.qi} / {battle.player.maxQi}
+            </div>
+            <div className="bar-wrap">
+              <div
+                className="bar-fill-qi"
+                style={{ width: `${(battle.player.qi / battle.player.maxQi) * 100}%` }}
+              />
+            </div>
+            <div className="status-row">
+              <span className="tag shield">🛡️ 护体 {battle.player.shield}</span>
+              <span className="tag combo">🔥 连击 {battle.player.combo}</span>
+              {battle.player.focus && <span className="tag focus">✨ 凝神(+50%)</span>}
+            </div>
+          </div>
+
+          {/* 敌人 */}
+          <div className="fighter-card">
+            <div className="float-layer">
+              {enemyFloats.map((f) => (
+                <div key={f.id} className={`float-pop ${f.kind}`}>{f.text}</div>
+              ))}
+            </div>
+            <div className="fighter-title">
+              <span>{ENEMY_EMOJI[battle.enemy.id]} {battle.enemy.name}</span>
+              <span className="tag intent">
+                下个意图：{formatIntent(nextIntent, battle.enemy.alertBoost, battle.enemy.chargeMult)}
+              </span>
+            </div>
+            <div style={{ fontSize: 13, marginBottom: 4 }}>
+              生命：{battle.enemy.hp} / {battle.enemy.maxHp}
+            </div>
+            <div className="bar-wrap">
+              <div
+                className="bar-fill-hp"
+                style={{ width: `${(battle.enemy.hp / battle.enemy.maxHp) * 100}%` }}
+              />
+            </div>
+            <div className="status-row">
+              <span className="tag shield">🛡️ 护体 {battle.enemy.shield}</span>
+              <span className="tag poxian">💥 破绽 {battle.enemy.poxian}</span>
+              {battle.enemy.dianxueLayers.length > 0 && (
+                <span className="tag dianxue">
+                  👆 点穴 ×{battle.enemy.dianxueLayers.length}（{battle.enemy.dianxueLayers.map((t) => (t === 1 ? '完整' : '弱化')).join('/')}）
+                </span>
+              )}
+              {battle.enemy.dianxueAppliedCount >= 2 && (
+                <span className="tag closed">🚫 穴道已闭</span>
+              )}
+              {battle.enemy.chargeMult > 0 && (
+                <span className="tag intent">🔥 蓄力 ×{battle.enemy.chargeMult}</span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* 蓄势绝学气槽 */}
+        {meterCombo.type === 'meter' && (
+          <div className="panel" style={{ padding: '10px 14px' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', fontSize: 13 }}>
+              <strong>⚡ 蓄势气槽（{meterDisplay.name}）：</strong>
+              {Object.entries(meterCombo.quotas).map(([id, req]) => (
+                <span key={id} className="tag">
+                  {MANUAL_MAP[id].name}：{meterProg[id] ?? 0} / {req}
+                </span>
+              ))}
+              <span className={`tag ${meterFull ? 'combo' : ''}`}>
+                {meterFull
+                  ? `✅ 气槽已满！下次打出「${MANUAL_MAP[meterCombo.release].name}」释放`
+                  : `释放招式：${MANUAL_MAP[meterCombo.release].name}`}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* 套路执行条 */}
+        <div className="battle-slots">
+          {battle.slots.map((inst, idx) => {
+            const def = inst ? MANUAL_MAP[inst.id] : null;
+            const isActive = battle.activeSlotIndex === idx;
+            return (
+              <div
+                key={idx}
+                className={`battle-slot ${!inst ? 'empty' : ''} ${isActive ? 'active' : ''}`}
+              >
+                {inst && def ? (
+                  <>
+                    <div style={{ fontWeight: 700 }}>
+                      {idx + 1}. {STYLE_EMOJI[def.style]} {def.name}
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+                      {DATA.labels.phase[def.phase]} · 费 {def.cost} · Lv.{inst.level}
+                    </div>
+                  </>
+                ) : (
+                  <div>{idx + 1}. 空槽</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* 播控与结算 */}
+        <div className="controls-bar">
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {(['slow', 'medium', 'fast'] as SpeedKey[]).map((k) => (
+              <button
+                key={k}
+                className={speed === k ? 'active-pill' : ''}
+                onClick={() => setSpeed(k)}
+              >
+                {k === 'slow' ? '慢速' : k === 'medium' ? '中速' : '快速'}
+              </button>
+            ))}
+            <button
+              onClick={() => setPaused((p) => !p)}
+              disabled={battle.phase === 'victory' || battle.phase === 'defeat'}
+            >
+              {paused ? '继续播放' : '暂停'}
+            </button>
+            <button
+              onClick={handleStepBattle}
+              disabled={battle.phase === 'victory' || battle.phase === 'defeat'}
+            >
+              下一步
+            </button>
+            <button
+              onClick={handleSkipBattle}
+              disabled={battle.phase === 'victory' || battle.phase === 'defeat'}
+            >
+              跳过战斗
+            </button>
+          </div>
+
+          <div>
+            {battle.phase === 'victory' && (
+              <button className="primary" onClick={handleBattleContinueAfterWin}>
+                胜利！继续领赏 →
+              </button>
+            )}
+            {battle.phase === 'defeat' && (
+              <button className="danger" onClick={handleReturnToTitleKeepSeed}>
+                战败（{battle.defeatReason}）· 返回标题
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* 战斗日志 */}
+        <div className="log-box" ref={logBoxRef}>
+          {battleLogs.length === 0 ? (
+            <div style={{ color: 'var(--muted)' }}>战斗开始，准备出招……</div>
+          ) : (
+            battleLogs.map((ev, i) => (
+              <div key={i} className={`log-line ${ev.type}`}>
+                {ev.text}
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // 5. 局后抽卡
+  if (run.screen === 'draft') {
+    const rerollCost = getRerollCost(run.wins, run.draftRerolls);
+    const isLibraryFull = run.library.length >= MAX_LIBRARY_SIZE;
+    const idCounts: Record<string, number> = {};
+    for (const m of run.library) idCounts[m.id] = (idCounts[m.id] ?? 0) + 1;
+
+    return (
+      <div className="app-shell">
+        {TopHud}
+        <div className="panel">
+          <h3>战后研习秘籍（三选一）</h3>
+          {run.draftRerolls >= 2 && (
+            <div className="alert-banner">
+              ⚠️ 本界面已重抽 ≥ 2 次，已触发「敌军警觉」（下一场战斗敌人攻击伤害 +2）！
+            </div>
+          )}
+          {isLibraryFull && (
+            <div className="alert-banner">
+              藏经阁已满（{run.library.length}/{MAX_LIBRARY_SIZE}），请在下方遗忘或融合后再选取新秘籍，或直接跳过。
+            </div>
+          )}
+
+          <div className="draft-grid">
+            {run.draftCards.map((card) => {
+              const def = MANUAL_MAP[card.id];
+              return (
+                <div
+                  key={card.id}
+                  className={`draft-card rarity-${def.rarity} ${card.locked ? 'locked-card' : ''}`}
+                >
+                  <div>
+                    <div className="manual-head" style={{ fontSize: 16 }}>
+                      <span>{STYLE_EMOJI[def.style]} {def.name}</span>
+                      <span className="badge">费 {def.cost}</span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', margin: '8px 0' }}>
+                      <span className={`badge phase-${def.phase}`}>{DATA.labels.phase[def.phase]}</span>
+                      <span className="badge">{DATA.labels.rarity[String(def.rarity)]}</span>
+                      <span className="badge">{DATA.labels.style[def.style]}</span>
+                      {def.heavy && <span className="badge heavy">重击</span>}
+                      {card.locked && <span className="badge lv">已锁定</span>}
+                    </div>
+                    <p style={{ fontSize: 13, color: '#e7dccb', margin: 0 }}>{def.desc}</p>
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <button
+                      className="primary"
+                      disabled={isLibraryFull}
+                      onClick={() => handlePickDraftCard(card.id)}
+                    >
+                      收入藏经阁
+                    </button>
+                    <button
+                      disabled={!card.locked && run.gold < LOCK_COST}
+                      onClick={() => handleToggleLockDraftCard(card.id)}
+                    >
+                      {card.locked ? '取消锁定（免费）' : `锁定（${LOCK_COST} 银两）`}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'space-between' }}>
+            <button
+              disabled={run.gold < rerollCost}
+              onClick={handleRerollDraft}
+            >
+              🔄 重抽未锁定（{rerollCost} 银两 · 本次已重抽 {run.draftRerolls} 次）
+            </button>
+            <button onClick={handleSkipDraft}>
+              跳过选卡（+{SKIP_BONUS} 银两）
+            </button>
+          </div>
+        </div>
+
+        {/* 抽卡界面内快速整理藏经阁（满 8 本时可直接遗忘/融合） */}
+        <div className="panel">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <h3 style={{ margin: 0 }}>藏经阁管理（{run.library.length}/{MAX_LIBRARY_SIZE}）</h3>
+            {fusePickUid && (
+              <span style={{ fontSize: 12, color: '#34d399' }}>已选融合源，请点另一本同名秘籍</span>
+            )}
+          </div>
+          <div className="manual-grid">
+            {run.library.map((inst) => {
+              const def = MANUAL_MAP[inst.id];
+              const canFuse =
+                (idCounts[inst.id] ?? 0) >= 2 &&
+                inst.level < 3 &&
+                run.library.some(
+                  (other) => other.uid !== inst.uid && other.id === inst.id && Math.max(other.level, inst.level) < 3
+                );
+              return (
+                <div
+                  key={inst.uid}
+                  className={`manual-card rarity-${def.rarity} ${
+                    fusePickUid === inst.uid ? 'selected-fuse' : ''
+                  }`}
+                >
+                  <div className="manual-head">
+                    <span>{STYLE_EMOJI[def.style]} {def.name}</span>
+                    <span className="badge lv">Lv.{inst.level}</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>{def.desc}</div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {canFuse && (
+                      <button
+                        style={{ padding: '4px 8px', fontSize: 12, borderColor: '#10b981' }}
+                        onClick={() => handleFuseClick(inst.uid)}
+                      >
+                        {fusePickUid === inst.uid ? '取消' : '融合'}
+                      </button>
+                    )}
+                    <button
+                      className="danger"
+                      style={{ padding: '4px 8px', fontSize: 12 }}
+                      onClick={() => handleForget(inst.uid)}
+                    >
+                      遗忘(+{FORGET_REFUND})
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 6. 通关页
+  return (
+    <div className="app-shell">
+      <div className="title-card" style={{ maxWidth: 640 }}>
+        <h1 className="title-logo" style={{ fontSize: 34, letterSpacing: 3 }}>风陵渡 · 通关</h1>
+        <p className="title-sub">金刀寨主伏诛，第一章《风陵渡》圆满收官！</p>
+        <div style={{ display: 'flex', justifyContent: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 20 }}>
+          <span className="hud-pill">🎲 种子：{run.seed}</span>
+          <span className="hud-pill">❤️ 剩余生命：{run.hp}/{run.maxHp}</span>
+          <span className="hud-pill">🪙 银两：{run.gold}</span>
+          <span className="hud-pill">📜 招式槽：{run.slotsCount}</span>
+        </div>
+
+        <div className="panel" style={{ textAlign: 'left' }}>
+          <h3>本局已悟绝学（{run.discoveredCombos.length}/{DATA.combos.length}）</h3>
+          {run.discoveredCombos.length === 0 ? (
+            <p style={{ fontSize: 13, color: 'var(--muted)', margin: 0 }}>本局未曾悟出绝学，纯凭基础招式破关！</p>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {run.discoveredCombos.map((cid) => {
+                const c = COMBO_MAP[cid];
+                return (
+                  <div key={cid} className="tag combo" style={{ borderRadius: 8, padding: '8px 10px' }}>
+                    <strong>★ {c.name}</strong>：{c.desc}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <button className="primary" style={{ width: '100%', padding: '12px' }} onClick={handleReturnToTitleKeepSeed}>
+          返回标题，再开一局
+        </button>
+      </div>
+    </div>
+  );
+}
+7. src/main.tsx
+TypeScript
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import App from './App';
+import './styles.css';
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+本地运行方式
+Bash
+npm create vite@latest wuxue-demo -- --template react-ts
+cd wuxue-demo
+# 将上述 7 个文件写入 src/ 后：
+npm install
+npm run dev
+规则与机制自检要点
+随机与复现：全项目零 Math.random()，种子经 hashSeed + mulberry32Next 推进并持久化在 RunState.rngState，同一局同种子下抽卡、暴击与金刀寨主 30% 点穴抵抗完全可复现。
+伤害流水线与状态：严格按 基础值 × 功力(1+min(1.5, 精通+凝神)) × 破势(1+min(1.5, 破绽×0.25)) × 承势(0.5或1) × 暴击 计算并用 Math.round 取整；多段招整招只掷一次暴击、破绽只在第一段全部消耗；消耗破绽 ≥ 3 且结算后敌人生命 < 25% 触发「处决」；真实伤害不走上述倍率、无视护体、不加连击。
+点穴递减与抵抗：用 dianxueLayers（队列保存层阶 1 或 2）与 dianxueAppliedCount 区分第 1 次完整（重击必暴 ×2 / 敌跳过）、第 2 次弱化（重击必暴 ×1.5 / 敌意图数值 ×0.5、蓄力只记 ×1.5）、第 3 次起显示「穴道已闭」，首领 30% 抵抗且抵抗不计数。
+绝学系统：顺序绝学每回合最多触发一次，断招清空连击与出招序列；蓄势绝学「降龙十八掌」跨回合累计配额并在战斗界面实时展示气槽进度，释放后清槽可再充；未悟出前在编排实时预览显示「？？？」，实战首次触发后解锁名称。

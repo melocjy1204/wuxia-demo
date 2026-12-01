@@ -1,1 +1,23 @@
-# wuxia-demo
+# 武侠秘籍自走棋 demo
+
+浏览器里直接玩的单文件静态 demo。
+
+## 在线游玩
+
+打开 [https://melocjy1204.github.io/wuxia-demo/](https://melocjy1204.github.io/wuxia-demo/)。
+
+也可以把仓库根目录的 `index.html` 下载到本地，用浏览器打开（支持 `file://`）。
+
+## 重新构建
+
+源码在 `src-project/`（Vite + React + TypeScript）。在该目录执行：
+
+```bash
+cd src-project && npm ci && npm run build
+```
+
+然后把单文件产物复制到仓库根目录，覆盖在线页面用的 `index.html`：
+
+```bash
+cp src-project/dist/index.html index.html
+```
