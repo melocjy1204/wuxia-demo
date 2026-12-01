@@ -31,7 +31,7 @@ import {
 } from './engine';
 import { generateRandomSeedString } from './rng';
 import type { ManualInstance, RunState, StageDef } from './types';
-import { InkTransition, Stage } from './Stage';
+import { FullscreenButton, InkTransition, Stage } from './Stage';
 import { RealtimeStage } from './RealtimeStage';
 import { ENEMY_LOOK, Figure } from './Figures';
 
@@ -642,7 +642,7 @@ export default function App() {
   }
 
   return (
-    <Stage>
+    <Stage guardBack={!!run}>
       {content}
       <InkTransition state={ink} />
     </Stage>
@@ -701,6 +701,8 @@ function TitleScreen({
           <button onClick={() => setSeedInput(generateRandomSeedString())}>随机</button>
         </div>
         <button className="primary big" onClick={onStart}>踏入风陵渡（开始）</button>
+        <FullscreenButton className="fs-title" />
+        <div className="pwa-hint">手机建议先「全屏」再开始；iPhone 请用分享 → 添加到主屏幕，从主屏幕打开可避开 Safari 栏和边缘返回。</div>
         <div className="tp-foot">确定性种子 · 单机一章试玩 · 3 个副本 + 客栈</div>
       </div>
     </div>

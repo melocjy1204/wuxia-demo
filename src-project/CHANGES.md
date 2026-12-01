@@ -220,3 +220,34 @@ Joey 的要求：不要回合制，参考《矮人军团》（Dwarves）的实�
   - 同时测 rAF 帧间隔，截图存到 `shots/realtime/`。
 - `test/record_realtime.py`：录 `shots/realtime/run.mp4`（约 46s）。
 - 删掉 `test/dungeon.py`、`test/record_dungeon.py`（依赖旧的回合制 DOM）。
+
+# v0.4.1 手机全屏与防误触返回
+
+Joey：用手机试玩时容易误触浏览器返回（边缘滑动 / 手势 / 返回键），希望能全屏。战斗规则未改。
+
+## 1. 铺满可视区域
+- `index.html`：`viewport-fit=cover`、`theme-color`、`apple-mobile-web-app-capable`、独立应用标题。
+- 舞台按 `visualViewport` 缩放，并避开刘海安全区（`env(safe-area-inset-*)`）；根节点用 `100svh` / `100dvh`。
+- 竖屏（窄屏）显示「请横过手机」提示，并带一颗全屏按钮；横屏后 16:9 舞台尽量铺满（两侧或上下留黑边）。
+
+## 2. 「全屏」按钮
+- 标题页、竖屏提示、手机对局中（左下角）都有明确的「全屏」控制。
+- 由用户点击触发 Fullscreen API（主要是 Android Chrome）；成功后尝试 `orientation.lock('landscape')`。
+- 已全屏时按钮变为「退出全屏」。从主屏幕打开（standalone）时显示「已全屏」。
+- iOS Safari 基本没有元素全屏接口：按钮改为「全屏说明」，提示用分享 → 添加到主屏幕。
+
+## 3. 减少误触返回
+- `overscroll-behavior: none`、`touch-action: none`（舞台），禁止下拉刷新和边缘滑动把页面滑走。编排页 / 抽卡列表仍允许纵向滚动（`pan-y`）。
+- 进入一局后 `history.pushState` 拦住返回：Back 不会离开本页。系统返回在全屏时通常先退出全屏。点「重开」回到标题后解开守卫，不挡住有意退出。
+
+## 4. PWA / 添加到主屏幕
+- `public/manifest.webmanifest`：`display=standalone`、`orientation=landscape`、图标 192/512。
+- iOS：`apple-mobile-web-app-capable`、`apple-touch-icon`、`black-translucent` 状态栏。
+- Vite 构建会把清单 / 图标的链接稳定成无 hash 的相对路径，便于和单文件 HTML 一起发布。
+- 发布时请把 `wuxia-demo.html`（或 `dist/index.html`）与 `manifest.webmanifest`、`icons/` 放在同一目录。
+
+## 5. 测试
+- `test/mobile.py`：本地静态服务 + Playwright（竖屏 / 横屏手机视口、桌面 1280×720）。
+  - 检查提示、铺满、meta / manifest、overscroll、touch-action、全屏按钮、对局中 Back 不离开、桌面开局仍可用。
+  - 截图 → `shots/mobile/`。
+- `npm test` 仍 53/53。桌面布局与原先一致（标题页多了一颗全屏按钮和一行主屏幕提示）。
