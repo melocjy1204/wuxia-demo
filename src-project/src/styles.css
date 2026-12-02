@@ -237,20 +237,44 @@ input[type="text"] {
 .prep-body {
   flex: 1; min-height: 0; display: grid; gap: 8px; padding: 8px 12px 10px;
   grid-template-columns: 1fr 280px;
-  grid-template-rows: minmax(200px, auto) 1fr;
+  grid-template-rows: 1fr auto;
 }
-.prep-routine { grid-column: 1; grid-row: 1; display: flex; flex-direction: column; min-height: 0; }
+.prep-routine { grid-column: 1; grid-row: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .prep-intel { grid-column: 2; grid-row: 1 / span 2; display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow: auto; }
-.prep-bag { grid-column: 1; grid-row: 2; display: flex; flex-direction: column; min-height: 0; }
+.prep-bag { grid-column: 1; grid-row: 2; display: flex; flex-direction: column; min-height: 0; max-height: 200px; }
 .prep-bag.drag-over { outline: 2px solid #fbbf24; outline-offset: -2px; background: #3a2a14; }
 .col-lib, .col-slots { display: flex; flex-direction: column; }
-.manual-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; overflow-y: auto; padding-right: 4px; align-content: start; touch-action: none; }
-.bag-empty { grid-column: 1 / -1; font-size: 13px; color: var(--muted); padding: 12px 4px; }
+.manual-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(136px, 1fr)); gap: 6px;
+  flex: 0 1 auto; min-height: 0; max-height: 116px;
+  overflow: auto; overscroll-behavior: contain;
+  padding: 2px 4px 6px; align-content: start;
+  touch-action: pan-x pan-y;
+  -webkit-overflow-scrolling: touch;
+}
+.bag-empty { grid-column: 1 / -1; font-size: 13px; color: var(--muted); padding: 8px 4px; }
 .manual-card {
   background: #241f1b; border: 1px solid var(--border); border-left: 4px solid var(--rarity1); border-radius: 8px; padding: 8px 10px;
-  display: flex; flex-direction: column; gap: 4px; cursor: grab; touch-action: none; min-height: 88px; user-select: none;
+  display: flex; flex-direction: column; gap: 4px; cursor: grab; user-select: none;
+}
+.prep-bag .manual-card, .manual-card.bag-chip {
+  min-height: 48px; max-height: 54px; padding: 5px 7px; gap: 2px;
+  touch-action: pan-x pan-y;
 }
 .manual-card.dragging { opacity: .45; }
+.manual-card.inspected { box-shadow: 0 0 0 2px #fbbf24; }
+.bag-detail {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+  padding: 6px 8px 8px; border-bottom: 1px solid var(--border); flex: 0 0 auto;
+}
+.bag-detail-main { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; flex: 1; }
+.bag-detail-main strong { font-size: 13.5px; }
+.bag-detail-desc { flex: 1 1 100%; font-size: 12px; color: #cfc3b3; line-height: 1.4; }
+.bag-detail-btns { display: flex; gap: 4px; flex: 0 0 auto; }
+.bag-detail-btns button { padding: 3px 8px; font-size: 12px; }
+.prep-bag .mname { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.prep-bag .badges { gap: 3px; flex-wrap: nowrap; overflow: hidden; }
+.prep-bag .badge { font-size: 10px; padding: 0 4px; }
 
 .manual-card.rarity-2 { border-left-color: var(--rarity2); }
 .manual-card.rarity-3 { border-left-color: var(--rarity3); }

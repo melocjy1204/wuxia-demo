@@ -10,6 +10,8 @@ v0.4.1 手机全屏、防误触返回、可添加到主屏幕横屏游玩。
 
 v0.5 开局两次三选一、藏经阁刷新/升级、真传秘籍、背包拖动上阵。
 
+v0.5.1 背包紧凑格子与滚动。
+
 ## 在线游玩
 
 打开 [https://melocjy1204.github.io/wuxia-demo/](https://melocjy1204.github.io/wuxia-demo/)。

@@ -72,6 +72,7 @@ export default function App() {
 
   // 编排页
   const [fusePickUid, setFusePickUid] = useState<string | null>(null);
+  const [bagInspectUid, setBagInspectUid] = useState<string | null>(null);
   const [restNotice, setRestNotice] = useState<string | null>(null);
 
 
@@ -93,6 +94,20 @@ export default function App() {
           let slots: Array<string | null> = DATA.slots.map(() => null);
           for (const m of lib) slots = quickEquipSlot(slots, lib, m.uid);
           return { ...r, library: lib, slots };
+        });
+      },
+      /** 测试用：往背包塞 n 本（可超过上限），不自动上阵 */
+      fillBag(n = 24) {
+        setRun((r) => {
+          if (!r) return r;
+          const ids = DATA.manuals.map((m) => m.id);
+          const lib: ManualInstance[] = Array.from({ length: n }, (_, i) => ({
+            uid: `dbg_${i}`,
+            id: ids[i % ids.length],
+            level: (1 + (i % 3)) as 1 | 2 | 3,
+            trueForm: i % 5 === 0
+          }));
+          return { ...r, library: lib, slots: DATA.slots.map(() => null) };
         });
       },
       gotoVictory() {
@@ -225,7 +240,11 @@ export default function App() {
       return { ...r, slots: moveSlot(r.slots, origin.index, target.index) };
     });
   }, []);
-  const { drag, bindDrag } = usePointerDrag(handlePointerDrop);
+  const handleBagTap = React.useCallback((origin: DragOrigin) => {
+    if (origin.from !== 'bag') return;
+    setBagInspectUid((cur) => (cur === origin.uid ? null : origin.uid));
+  }, []);
+  const { drag, bindDrag } = usePointerDrag(handlePointerDrop, handleBagTap);
   const dragOverSlot = drag?.over?.kind === 'slot' ? drag.over.index : null;
   const dragOverBag = drag?.over?.kind === 'bag';
   const dragId = run && drag ? run.library.find((m) => m.uid === drag.origin.uid)?.id : undefined;
@@ -242,6 +261,7 @@ export default function App() {
   function handleForget(uid: string) {
     if (!run) return;
     if (fusePickUid === uid) setFusePickUid(null);
+    if (bagInspectUid === uid) setBagInspectUid(null);
     setRun(forgetManual(run, uid));
   }
 
@@ -436,9 +456,40 @@ export default function App() {
                 {fusePickUid ? (
                   <span className="hint jade">已选融合源，点另一本同名秘籍</span>
                 ) : (
-                  <span className="hint">拖到同类型的套路槽上阵，或把槽里的秘籍拖回背包卸下</span>
+                  <span className="hint">点开详情；拖到上方套路槽上阵，或把槽里的秘籍拖回背包卸下</span>
                 )}
               </div>
+              {(() => {
+                const inspect = bagInspectUid ? libMap.get(bagInspectUid) : null;
+                const idef = inspect ? MANUAL_MAP[inspect.id] : null;
+                if (!inspect || !idef) return null;
+                const canFuse =
+                  (idCounts[inspect.id] ?? 0) >= 2 &&
+                  inspect.level < 3 &&
+                  run.library.some(
+                    (o) => o.uid !== inspect.uid && o.id === inspect.id && Math.max(o.level, inspect.level) < 3
+                  );
+                return (
+                  <div className="bag-detail">
+                    <div className="bag-detail-main">
+                      <strong>{STYLE_EMOJI[idef.style]} {idef.name}</strong>
+                      {inspect.trueForm && <span className="badge zhenchuan">真传</span>}
+                      <span className={`badge slot-${idef.slot}`}>{DATA.labels.slot[idef.slot]}</span>
+                      <span className="badge lv">Lv.{inspect.level}</span>
+                      <span className="bag-detail-desc">{idef.desc}{inspect.trueForm ? ' 真传功力额外 +50%。' : ''}</span>
+                    </div>
+                    <div className="bag-detail-btns">
+                      {canFuse && (
+                        <button className="jade" onClick={() => handleFuseClick(inspect.uid)}>
+                          {fusePickUid === inspect.uid ? '取消融合' : '融合'}
+                        </button>
+                      )}
+                      <button className="danger" onClick={() => handleForget(inspect.uid)}>遗忘+{FORGET_REFUND}</button>
+                      <button onClick={() => setBagInspectUid(null)}>关闭</button>
+                    </div>
+                  </div>
+                );
+              })()}
               <div className="manual-grid">
                 {run.library.length === 0 && (
                   <div className="bag-empty">藏经阁中选得的秘籍会收入此处，拖到上方套路槽上阵。</div>
@@ -447,40 +498,24 @@ export default function App() {
                   const def = MANUAL_MAP[inst.id];
                   const equippedIdx = run.slots.indexOf(inst.uid);
                   const isEquipped = equippedIdx !== -1;
-                  const canFuse =
-                    (idCounts[inst.id] ?? 0) >= 2 &&
-                    inst.level < 3 &&
-                    run.library.some(
-                      (o) => o.uid !== inst.uid && o.id === inst.id && Math.max(o.level, inst.level) < 3
-                    );
                   const isFuseSelected = fusePickUid === inst.uid;
+                  const isInspect = bagInspectUid === inst.uid;
                   return (
                     <div
                       key={inst.uid}
-                      {...bindDrag({ from: 'bag', uid: inst.uid })}
-                      className={`manual-card rarity-${def.rarity} ${isEquipped ? 'equipped' : ''} ${isFuseSelected ? 'selected-fuse' : ''} ${drag?.origin.uid === inst.uid ? 'dragging' : ''}`}
+                      data-bag-uid={inst.uid}
+                      title={`${def.name}${inst.trueForm ? ' · 真传' : ''}（${DATA.labels.slot[def.slot]} · Lv.${inst.level}）${def.desc}`}
+                      {...bindDrag({ from: 'bag', uid: inst.uid }, { touchHoldMs: 150, liftPx: 16 })}
+                      className={`manual-card bag-chip rarity-${def.rarity} ${isEquipped ? 'equipped' : ''} ${isFuseSelected ? 'selected-fuse' : ''} ${isInspect ? 'inspected' : ''} ${drag?.origin.uid === inst.uid ? 'dragging' : ''}`}
                     >
                       <div className="manual-head">
                         <span className="mname">{STYLE_EMOJI[def.style]} {def.name}</span>
-                        {def.slot === 'move' && <span className="badge cost">费{def.cost}</span>}
+                        {inst.trueForm && <span className="badge zhenchuan">真传</span>}
                       </div>
                       <div className="badges">
                         <span className={`badge slot-${def.slot}`}>{DATA.labels.slot[def.slot]}</span>
-                        {def.slot === 'move' && <span className={`badge phase-${def.phase}`}>{DATA.labels.phase[def.phase]}</span>}
-                        <span className="badge">{DATA.labels.rarity[String(def.rarity)]}</span>
-                        {inst.trueForm && <span className="badge zhenchuan">真传</span>}
                         <span className="badge lv">Lv.{inst.level}</span>
-                        {def.heavy && <span className="badge heavy">重击</span>}
                         {isEquipped && <span className="badge on">{DATA.slots[equippedIdx].type === 'move' ? `槽${equippedIdx + 1}` : '已装'}</span>}
-                      </div>
-                      <div className="mdesc">{def.desc}</div>
-                      <div className="mbtns">
-                        {canFuse && (
-                          <button className="jade" onClick={() => handleFuseClick(inst.uid)}>
-                            {isFuseSelected ? '取消融合' : '融合'}
-                          </button>
-                        )}
-                        <button className="danger" onClick={() => handleForget(inst.uid)}>遗忘+{FORGET_REFUND}</button>
                       </div>
                     </div>
                   );
