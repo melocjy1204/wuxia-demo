@@ -1,17 +1,20 @@
 import { COMBO_MAP, DATA, MANUAL_MAP } from './data';
 import { SeededRng, hashSeed } from './rng';
-import type { DraftCard, IntentDef, ManualDef, ManualInstance, RunState, SequenceComboDef, StageDef, StageEventDef } from './types';
+import type { DraftCard, DraftKind, IntentDef, ManualDef, ManualInstance, RouteNode, RunState, School, SequenceComboDef, StageDef, StageEventDef } from './types';
 import { createWorld, freshMeter, simulateWorld, type World } from './rt/world';
 export { freshMeter };
 
-export const MAX_LIBRARY_SIZE = 12;
+/** 秘籍总上限（套路 8 格 + 背包一页 16 格） */
+export const MAX_LIBRARY_SIZE = 24;
+/** 背包每页格子数（≈ Dwarves 固定 2×11 道具格；按页切换，不滚动） */
+export const BAG_PAGE_SIZE = 16;
 export const MAX_SLOTS_SIZE = DATA.slots.length;
 export const LOCK_COST = 8;
 export const FORGET_REFUND = 5;
 export const SKIP_BONUS = 5;
 
 /** 开局三选一的候选池：data 里标了 starter 的攻击招（单独一本也能打） */
-export function draftPool(kind: 'start' | 'elite' | 'boss'): ManualDef[] {
+export function draftPool(kind: DraftKind): ManualDef[] {
   if (kind === 'start') return DATA.manuals.filter((m) => m.starter);
   return DATA.manuals;
 }
@@ -24,9 +27,11 @@ export function createInitialRun(seed: string): RunState {
   return {
     seed: cleanSeed,
     rngState: nextRngState,
-    screen: 'draft',
+    screen: 'prep',
     nodeIndex: 0,
-    completedNodes: DATA.chapter.nodes.map(() => false),
+    route: [generateRouteRow(cleanSeed, 0, null)],
+    routePick: DATA.chapter.route.map(() => null),
+    school: null,
     hp: 50,
     maxHp: 50,
     maxQi: 10,
@@ -161,9 +166,22 @@ export function shopOddsLevel(run: RunState): number {
   return run.shopLevel + bonus;
 }
 
-function pickManualOfRarity(pool: ManualDef[], rarity: 1 | 2 | 3, usedIds: Set<string>, rng: SeededRng): ManualDef | null {
+/**
+ * 抽一本指定品阶的秘籍。选了路线流派时（≈ Dwarves 只从本 Biome 的道具表里抽），
+ * 有 schoolPull 的概率先从「该流派、品阶不高于本次掷出品阶」的秘籍里抽（优先同品阶），
+ * 否则照常在全池里均匀抽 —— 是倾向而不是独占，跨派组合仍有机会。
+ */
+function pickManualOfRarity(pool: ManualDef[], rarity: 1 | 2 | 3, usedIds: Set<string>, rng: SeededRng, school: School | null = null): ManualDef | null {
   const unused = pool.filter((m) => !usedIds.has(m.id));
   if (!unused.length) return null;
+  if (school && rng.chance(DATA.chapter.schoolPull)) {
+    const mine = unused.filter((m) => m.school === school && m.rarity <= rarity);
+    if (mine.length) {
+      const top = Math.max(...mine.map((m) => m.rarity));
+      const best = mine.filter((m) => m.rarity === top);
+      return best[Math.floor(rng.rng() * best.length)];
+    }
+  }
   let cands = unused.filter((m) => m.rarity === rarity);
   if (!cands.length) cands = unused.filter((m) => m.rarity <= rarity);
   if (!cands.length) cands = unused;
@@ -174,7 +192,8 @@ export function rollDraftCards(
   shopLevel: number,
   locked: DraftCard | null,
   rngState: number,
-  pool: ManualDef[] = DATA.manuals
+  pool: ManualDef[] = DATA.manuals,
+  school: School | null = null
 ): { cards: DraftCard[]; nextRngState: number } {
   const rng = new SeededRng(rngState);
   const cards: DraftCard[] = [];
@@ -187,7 +206,7 @@ export function rollDraftCards(
 
   while (cards.length < 3) {
     const rarity = rollRarityForShopLevel(rng, shopLevel);
-    const picked = pickManualOfRarity(pool, rarity, usedIds, rng);
+    const picked = pickManualOfRarity(pool, rarity, usedIds, rng, school);
     if (!picked) break;
     usedIds.add(picked.id);
     const trueForm = rng.chance(getTrueFormChance(shopLevel));
@@ -201,10 +220,11 @@ export function rerollDraftCards(
   currentCards: DraftCard[],
   shopLevel: number,
   rngState: number,
-  pool: ManualDef[] = DATA.manuals
+  pool: ManualDef[] = DATA.manuals,
+  school: School | null = null
 ): { cards: DraftCard[]; nextRngState: number } {
   const locked = currentCards.find((c) => c.locked) ?? null;
-  return rollDraftCards(shopLevel, locked, rngState, pool);
+  return rollDraftCards(shopLevel, locked, rngState, pool, school);
 }
 
 /** 花钱刷新当前三选一（≈ CardDeck.ReduceGoldAndReroll / RerollButton） */
@@ -215,7 +235,8 @@ export function refreshShop(run: RunState): RunState | null {
     run.draftCards,
     shopOddsLevel(run),
     run.rngState,
-    draftPool(run.draftRewardKind)
+    draftPool(run.draftRewardKind),
+    run.school
   );
   return {
     ...run,
@@ -235,11 +256,14 @@ export function upgradeShop(run: RunState): RunState | null {
   const cost = getShopUpgradeCost(run.shopLevel);
   if (run.gold < cost) return null;
   const next: RunState = { ...run, gold: run.gold - cost, shopLevel: run.shopLevel + 1 };
+  // 没有待领取的三选一时只升级，不凭空出卡
+  if (!next.draftCards.length) return next;
   const { cards, nextRngState } = rerollDraftCards(
     next.draftCards,
     shopOddsLevel(next),
     next.rngState,
-    draftPool(next.draftRewardKind)
+    draftPool(next.draftRewardKind),
+    next.school
   );
   return { ...next, rngState: nextRngState, draftCards: cards };
 }
@@ -283,12 +307,126 @@ export function forgetManual(run: RunState, uid: string): RunState {
   };
 }
 
-// ======================= 副本进度（纯函数，UI 与模拟共用） =======================
+// ======================= 路线（≈ Dwarves 战斗卡选择 + 固定 Raid Boss） =======================
 
-export function getStageDef(nodeIndex: number): StageDef | null {
-  const node = DATA.chapter.nodes[nodeIndex];
-  return node?.kind === 'stage' && node.stage ? DATA.stages[node.stage] : null;
+export const ROUTE_ROWS = DATA.chapter.route.length;
+const SCHOOLS: School[] = ['gang', 'ling', 'nei'];
+
+/**
+ * 生成第 row 行的可选节点。每行用 (种子, 行号, 当前流派) 单独派生随机状态，
+ * 和 Dwarves 每张战斗卡各存一份 Random.state 一样：刷新页面/读档结果不变。
+ * 流派分配 ≈ ButtonCreator.GetBattleBiome：keepSchoolChance 保持当前流派，否则随机；
+ * 同一行尽量不重复，保证三条路倾向各不相同。最后一行是固定的终局首领（不带流派）。
+ */
+export function generateRouteRow(seed: string, row: number, current: School | null): RouteNode[] {
+  const def = DATA.chapter.route[row];
+  if (!def) return [];
+  const rng = new SeededRng(hashSeed(`${seed}:route:${row}:${current ?? '-'}`));
+  if (def.kinds.length === 1 && def.kinds[0] === 'boss') {
+    return [{ id: `r${row}_boss`, row, kind: 'boss', stage: def.stages?.[0], school: null }];
+  }
+  const stages = def.stages ? rng.shuffle([...def.stages]) : [];
+  const kinds = rng.shuffle([...def.kinds]).slice(0, def.choices);
+  const free = rng.shuffle([...SCHOOLS]);
+  const schools: School[] = [];
+  for (let i = 0; i < kinds.length; i++) {
+    let s: School;
+    if (i === 0 && current && rng.chance(DATA.chapter.keepSchoolChance)) s = current;
+    else s = free.find((x) => !schools.includes(x)) ?? free[i % free.length];
+    schools.push(s);
+  }
+  return kinds.map((kind, i) => ({
+    id: `r${row}_${i}`,
+    row,
+    kind,
+    stage: kind === 'fight' || kind === 'elite' ? stages[i % Math.max(1, stages.length)] : undefined,
+    school: schools[i]
+  }));
 }
+
+/** 当前行的可选节点 */
+export function currentRow(run: RunState): RouteNode[] {
+  return run.route[run.nodeIndex] ?? [];
+}
+
+/** 当前行选中的节点（进副本后用） */
+export function currentNode(run: RunState): RouteNode | null {
+  const id = run.routePick[run.nodeIndex];
+  return currentRow(run).find((n) => n.id === id) ?? null;
+}
+
+/** 节点对应的副本定义；精英节点把第一波杂兵换成精英波（多一次战后三选一） */
+export function getNodeStage(node: RouteNode | null): StageDef | null {
+  if (!node?.stage) return null;
+  const base = DATA.stages[node.stage];
+  if (!base) return null;
+  if (node.kind !== 'elite') return base;
+  let replaced = false;
+  const events = base.events.map((e) => {
+    if (!replaced && e.type === 'wave' && e.kind === 'minion') {
+      replaced = true;
+      return { ...e, kind: 'elite' as const, enemies: [...DATA.chapter.eliteWave.enemies], title: DATA.chapter.eliteWave.title };
+    }
+    return e;
+  });
+  return { ...base, events };
+}
+
+export function getStageDef(run: RunState): StageDef | null {
+  return getNodeStage(currentNode(run));
+}
+
+export function isFinalRow(row: number): boolean {
+  return row >= ROUTE_ROWS - 1;
+}
+
+/** 能否出发：还有没领的三选一时先去藏经阁（避免奖励被跳过） */
+export function canDepart(run: RunState): boolean {
+  return run.screen === 'prep' && run.draftCards.length === 0 && !!currentRow(run).length;
+}
+
+/** 推进到下一行（生成下一行节点，倾向取决于刚走过的节点） */
+function advanceRow(run: RunState): RunState {
+  const row = run.nodeIndex + 1;
+  const route = [...run.route];
+  if (!route[row]) route[row] = generateRouteRow(run.seed, row, run.school);
+  return { ...run, nodeIndex: row, route };
+}
+
+export interface EnterNodeResult {
+  run: RunState;
+  /** stage = 进入副本；rest = 已调息；event = 奇遇三选一已排入藏经阁 */
+  effect: 'stage' | 'rest' | 'event';
+  heal?: number;
+  gold?: number;
+}
+
+/**
+ * 选择并进入当前行的一个节点（≈ ButtonCreator.ButtonClick 设 nextBiome → StartBattle 里 UpdateBiome）。
+ * 选择即决定流派倾向：之后的三选一（包括本节点战后奖励）偏向该派。
+ */
+export function enterNode(run: RunState, nodeId: string): EnterNodeResult | null {
+  if (!canDepart(run)) return null;
+  const node = currentRow(run).find((n) => n.id === nodeId);
+  if (!node) return null;
+  const picks = [...run.routePick];
+  picks[run.nodeIndex] = node.id;
+  let r: RunState = { ...run, routePick: picks, school: node.school ?? run.school };
+  if (node.kind === 'rest') {
+    const heal = Math.min(r.maxHp - r.hp, Math.floor(r.maxHp * DATA.chapter.restHeal));
+    r = advanceRow({ ...r, hp: r.hp + heal });
+    return { run: r, effect: 'rest', heal };
+  }
+  if (node.kind === 'event') {
+    const gold = DATA.chapter.rewards.event.gold;
+    const heal = Math.min(r.maxHp - r.hp, Math.floor(r.maxHp * DATA.chapter.eventHeal));
+    r = advanceRow({ ...r, gold: r.gold + gold, hp: r.hp + heal });
+    return { run: openDraft({ ...r, draftQueue: ['event'] }), effect: 'event', gold, heal };
+  }
+  return { run: startStage(r), effect: 'stage' };
+}
+
+// ======================= 副本进度（纯函数，UI 与模拟共用） =======================
 
 export function stageWaves(stage: StageDef) {
   return stage.events.filter((e): e is Extract<StageEventDef, { type: 'wave' }> => e.type === 'wave');
@@ -305,15 +443,15 @@ export function startStage(run: RunState): RunState {
 
 export interface StageOutcome {
   run: RunState;
-  /** 'draft' = 副本结束进入三选一；'victory' = 章节通关；'defeat' = 阵亡 */
-  next: 'draft' | 'victory' | 'defeat';
+  /** 'prep' = 回营地（奖励已排进藏经阁）；'victory' = 章节通关；'defeat' = 阵亡 */
+  next: 'prep' | 'victory' | 'defeat';
   goldGain: number;
   slotGain: number;
 }
 
 /** 当前副本的实时世界（套路在此锁定：之后整个副本都用这份 slots） */
 export function createStageWorld(run: RunState): World {
-  const stage = getStageDef(run.nodeIndex);
+  const stage = getStageDef(run);
   if (!stage) throw new Error('not a stage node');
   const libMap = new Map(run.library.map((m) => [m.uid, m]));
   return createWorld({
@@ -332,15 +470,15 @@ export function createStageWorld(run: RunState): World {
 
 /**
  * 副本打完后的结算（≈ BattleManager.BattleOver → MainManager.BattleClear）：
- * 气血原样带走；银两 = 路上拾取 + 击杀赏金（战斗中已静默累加）；关底：招式槽 +1，
- * 然后依次三选一（关底 1 次 + 精英各 1 次）；最后一关直接通关。
+ * 气血原样带走；银两 = 路上拾取 + 击杀赏金；然后回营地，三选一排进藏经阁
+ * （关底 draws 次 + 精英各 1 次）；终局首领打完直接通关。
  */
 export function finishStage(run: RunState, w: World): StageOutcome {
   const discovered = Array.from(new Set([...run.discoveredCombos, ...w.newly]));
   if (w.status !== 'cleared') {
     return { run: { ...run, hp: 0, rngState: w.rng.getState(), discoveredCombos: discovered, stage: null }, next: 'defeat', goldGain: w.gold, slotGain: 0 };
   }
-  let r: RunState = {
+  const r: RunState = {
     ...run,
     rngState: w.rng.getState(),
     discoveredCombos: discovered,
@@ -351,15 +489,12 @@ export function finishStage(run: RunState, w: World): StageOutcome {
     enemyAlert: false,
     stage: null
   };
-  const completed = [...r.completedNodes];
-  completed[r.nodeIndex] = true;
-  r = { ...r, completedNodes: completed };
-  if (r.nodeIndex >= DATA.chapter.nodes.length - 1) {
+  if (isFinalRow(r.nodeIndex)) {
     return { run: { ...r, screen: 'victory' }, next: 'victory', goldGain: w.gold, slotGain: 0 };
   }
-  const slotGain = 0;
-  const queue: Array<'elite' | 'boss'> = [...Array(DATA.chapter.rewards.boss.draws).fill('boss'), ...Array(w.eliteLoot).fill('elite')];
-  return { run: openDraft({ ...r, draftQueue: queue }), next: 'draft', goldGain: w.gold, slotGain };
+  const queue: DraftKind[] = [...Array(DATA.chapter.rewards.boss.draws).fill('boss'), ...Array(w.eliteLoot).fill('elite')];
+  const next = advanceRow({ ...r, screen: 'prep' });
+  return { run: openDraft({ ...next, draftQueue: queue }), next: 'prep', goldGain: w.gold, slotGain: 0 };
 }
 
 /** 无头打完当前副本 */
@@ -368,13 +503,13 @@ export function runStageHeadless(run: RunState, maxSeconds = 900): { outcome: St
   return { outcome: finishStage(run, w), world: w };
 }
 
-/** 从 draftQueue 取下一次三选一；队列空则回地图前往下一站 */
+/** 从 draftQueue 取下一次三选一（在营地「藏经阁」页领取）；队列空则清空报价 */
 export function openDraft(run: RunState): RunState {
   const [kind, ...rest] = run.draftQueue;
-  if (!kind) return { ...run, nodeIndex: run.nodeIndex + 1, screen: 'map' };
+  if (!kind) return { ...run, draftCards: [], draftQueue: [], lockedCardId: null };
   const reward = DATA.chapter.rewards[kind];
   const odds = run.shopLevel + (reward.rarity_bonus ?? 0);
-  const { cards, nextRngState } = rollDraftCards(odds, null, run.rngState, draftPool(kind));
+  const { cards, nextRngState } = rollDraftCards(odds, null, run.rngState, draftPool(kind), kind === 'start' ? null : run.school);
   return {
     ...run,
     rngState: nextRngState,
@@ -382,17 +517,12 @@ export function openDraft(run: RunState): RunState {
     draftRerolls: 0,
     draftRewardKind: kind,
     draftQueue: rest,
-    lockedCardId: null,
-    screen: 'draft'
+    lockedCardId: null
   };
 }
 
-/** 抽卡（选/跳过）之后：开局要连抽两次才进编排页；否则继续队列或回地图 */
+/** 抽卡（选/跳过）之后：继续队列；全部领完则藏经阁空置，可去路线页出发 */
 export function afterDraft(run: RunState): RunState {
-  if (run.draftRewardKind === 'start') {
-    if (run.draftQueue[0] === 'start') return openDraft(run);
-    return { ...run, screen: 'prep', draftCards: [], draftRewardKind: 'elite' };
-  }
   return openDraft(run);
 }
 

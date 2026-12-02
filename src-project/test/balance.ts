@@ -1,11 +1,13 @@
 // 整章平衡模拟（实时引擎，固定步长无头跑）：npx tsx test/balance.ts [局数]
 // naive = 开局 / 每次抽卡都拿第一张，放进第一个类型匹配的空槽，从不调整顺序
 // combo = 抽卡优先拿绝学配方与内功/轻功；每次进副本前用「木桩试打」（实时引擎跑 10 秒）挑伤害最高的排列（副本内锁定）
+// 路线：naive 每行都选第一个节点；combo 选还缺的配方件最多的流派，血少时避开精英、第三行血少去客栈
 import {
   createInitialRun, startStage, runStageHeadless, pickDraftCard, afterDraft, getRerollCost,
   getShopUpgradeCost, refreshShop, upgradeShop,
-  MAX_LIBRARY_SIZE, previewSequenceCombos, quickEquipSlot, canPlace, draftPool, getStageDef, stageWaves
+  MAX_LIBRARY_SIZE, previewSequenceCombos, quickEquipSlot, canPlace, draftPool, getStageDef, stageWaves, enterNode, currentRow
 } from '../src/engine';
+import type { RouteNode } from '../src/types';
 import { createWorld, simulateWorld, stepWorld, DT } from '../src/rt/world';
 import { DATA, MANUAL_MAP } from '../src/data';
 import type { ManualInstance, RunState } from '../src/types';
@@ -13,6 +15,11 @@ import type { ManualInstance, RunState } from '../src/types';
 type Policy = 'naive' | 'combo';
 const N = Number(process.argv[2] ?? 200);
 const DEBUG = !!process.env.DEBUG;
+if (process.env.PULL) (DATA.chapter as any).schoolPull = Number(process.env.PULL);
+const ROUTE_MODE = process.env.ROUTE ?? '';
+if (process.env.HEAL) DATA.realtime.stageHeal = Number(process.env.HEAL);
+if (process.env.EVHEAL) (DATA.chapter as any).eventHeal = Number(process.env.EVHEAL);
+if (process.env.DMG) DATA.realtime.enemyDmgScale = Number(process.env.DMG);
 // 实时版：吐纳（回内力）是续航核心，排第一；其后是绝学配方件
 const PRIORITY = ['tuna', 'kaishan', 'chansi', 'youlong', 'ningshen', 'huifeng', 'duoming', 'yiyang', 'huagong', 'luohan', 'jinzhong', 'lianhuan'];
 const PASSIVE_PRIORITY = ['yijin', 'jiuyang', 'zixia', 'lingbo', 'tiyun', 'caoshang'];
@@ -100,6 +107,26 @@ function draft(run: RunState, policy: Policy): RunState {
   return pickDraftCard(r, pick.id);
 }
 
+/** 路线选择 */
+function chooseNode(run: RunState, policy: Policy): RouteNode {
+  const row = currentRow(run);
+  if (policy === 'naive' || row.length === 1) return row[0];
+  if (ROUTE_MODE.startsWith('prefer:')) { const want = ROUTE_MODE.slice(7).split(','); return row.find((n) => want.includes(n.stage ?? '') && n.kind !== 'elite') ?? row.find((n) => n.kind === 'rest') ?? row.find((n) => n.kind === 'fight') ?? row[0]; }
+  if (ROUTE_MODE.startsWith('school:')) { const s = ROUTE_MODE.slice(7); if (row.some((n) => n.kind === 'rest')) return run.hp / run.maxHp < 0.75 ? row.find((n) => n.kind === 'rest')! : row.find((n) => n.kind === 'event')!; return [...row].sort((a, b) => Number(b.school === s) - Number(a.school === s) - (b.kind === 'elite' ? 2 : 0) + (a.kind === 'elite' ? 2 : 0))[0]; }
+  if (ROUTE_MODE === 'classic') return row.find((n) => n.stage === 'dukou' || n.stage === 'luwei' || n.kind === 'rest' || n.kind === 'boss') ?? row[0];
+  if (ROUTE_MODE === 'first') return row.find((n) => n.kind === 'rest') ?? row.find((n) => n.kind === 'fight') ?? row[0];
+  const hpPct = run.hp / run.maxHp;
+  if (row.some((n) => n.kind === 'rest')) return hpPct < 0.75 ? row.find((n) => n.kind === 'rest')! : row.find((n) => n.kind === 'event')!;
+  const owned = new Set(run.library.map((m) => m.id));
+  // 缺什么补什么：还缺的核心招式 + 还空着的内功 / 轻功槽（被动对续航最关键，权重 ×2）
+  const hasType = (t: string) => run.library.some((m) => MANUAL_MAP[m.id].slot === t);
+  const want = (n: RouteNode) =>
+    PRIORITY.slice(0, 6).filter((id) => !owned.has(id) && MANUAL_MAP[id].school === n.school).length +
+    2 * PASSIVE_PRIORITY.filter((id) => MANUAL_MAP[id].school === n.school && !hasType(MANUAL_MAP[id].slot)).length +
+    (n.kind === 'elite' ? -2 : 0);
+  return [...row].sort((a, b) => want(b) - want(a))[0];
+}
+
 interface Result { win: boolean; diedAt: string; combos: number; secs: number[]; fights: number; dmgTaken: number; dodges: number }
 
 function simulate(seed: string, policy: Policy): Result {
@@ -108,16 +135,17 @@ function simulate(seed: string, policy: Policy): Result {
   const secs: number[] = []; let dmgTaken = 0, dodges = 0;
   for (let guard = 0; guard < 200; guard++) {
     if (run.screen === 'victory') return { win: true, diedAt: '', combos: run.discoveredCombos.length, secs, fights: secs.length, dmgTaken, dodges };
-    if (run.screen === 'draft') { run = draft(run, policy); continue; }
-    if (run.screen === 'map' || run.screen === 'prep') {
-      const node = DATA.chapter.nodes[run.nodeIndex];
-      if (node.kind === 'rest') { run = { ...run, hp: Math.min(run.maxHp, run.hp + Math.floor(run.maxHp * 0.4)), nodeIndex: run.nodeIndex + 1, screen: 'map' }; continue; }
-      run = policy === 'combo' ? { ...run, slots: arrange(run, rnd) } : equipNaive(run);
-      run = startStage(run);
+    if (run.screen === 'prep' && run.draftCards.length) { run = draft(run, policy); continue; }
+    if (run.screen === 'prep') {
+      const node = chooseNode(run, policy);
+      if (node.stage) run = policy === 'combo' ? { ...run, slots: arrange(run, rnd) } : equipNaive(run);
+      const res = enterNode(run, node.id);
+      if (!res) throw new Error('cannot enter ' + node.id);
+      run = res.run;
       continue;
     }
     if (run.screen === 'stage') {
-      const stage = getStageDef(run.nodeIndex)!;
+      const stage = getStageDef(run)!;
       const { outcome, world } = runStageHeadless(run);
       if (DEBUG) console.log(policy, stage.id, run.slots.map((u) => (u ? run.library.find((m) => m.uid === u)!.id : "-")).join(","), outcome.next, world.t.toFixed(1), JSON.stringify(world.stats), world.h.fizzles, JSON.stringify(world.h.combosTriggered));
       secs.push(world.t); dmgTaken += world.stats.dmgTaken; dodges += world.stats.dodges;

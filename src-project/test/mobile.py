@@ -70,7 +70,7 @@ def start_run(pg):
     pg.wait_for_selector('.chapter-card')
     pg.wait_for_timeout(300)
     pg.locator('.chapter-card').click()
-    pg.wait_for_selector('.draft-screen, .prep-screen')
+    pg.wait_for_selector('.hub-screen')
     pg.wait_for_timeout(200)
 
 failed = []
@@ -147,7 +147,7 @@ with sync_playwright() as p:
     still = pg.evaluate("!!window.__wuxiaDebug.getRun()")
     screen2 = pg.evaluate("window.__wuxiaDebug.getRun()?.screen")
     print('back trap', url_before, pg.url, still, screen, screen2)
-    check('对局中 Back 不离开页面', still and 'wuxia-demo.html' in pg.url and screen2 in ('draft', 'prep', 'map', 'stage', 'victory'))
+    check('对局中 Back 不离开页面', still and 'wuxia-demo.html' in pg.url and screen2 in ('prep', 'stage', 'victory'))
     shot(pg, '04-back-trapped-in-run')
 
     # 有意返回标题后，守卫应解开（不再 push）；这里只确认重开仍可用
@@ -174,7 +174,7 @@ with sync_playwright() as p:
     check('桌面标题仍有全屏按钮（标题栏内）', pg.locator('.title-panel .fs-btn').count() == 1)
     shot(pg, '05-desktop-title')
     start_run(pg)
-    check('桌面开局流程仍可用', pg.locator('.draft-screen, .prep-screen').count() > 0)
+    check('桌面开局流程仍可用', pg.locator('.hub-screen').count() > 0)
     shot(pg, '06-desktop-start-draft')
     ctx.close()
     b.close()

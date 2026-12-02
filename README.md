@@ -12,6 +12,8 @@ v0.5 开局两次三选一、藏经阁刷新/升级、真传秘籍、背包拖�
 
 v0.5.1 背包紧凑格子与滚动。
 
+v0.6 营地底栏分页、背包格子拖拽、合成独立页、路线选择与流派倾向。
+
 ## 在线游玩
 
 打开 [https://melocjy1204.github.io/wuxia-demo/](https://melocjy1204.github.io/wuxia-demo/)。

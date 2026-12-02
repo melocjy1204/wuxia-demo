@@ -42,6 +42,15 @@ export class SeededRng {
   getState(): number {
     return this.state >>> 0;
   }
+
+  /** Fisher–Yates（原地打乱并返回） */
+  shuffle<T>(arr: T[]): T[] {
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(this.rng() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+  }
 }
 
 export function generateRandomSeedString(): string {

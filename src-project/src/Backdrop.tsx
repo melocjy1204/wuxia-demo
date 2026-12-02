@@ -50,7 +50,7 @@ export const THEMES: Record<string, { sky: string; sun: string; far: string; mid
 };
 
 export function buildBackdrop(stage: StageDef) {
-  const th = THEMES[stage.id] ?? THEMES.dukou;
+  const th = THEMES[stage.theme ?? stage.id] ?? THEMES.dukou;
   const seed = stage.id.split('').reduce((a, c) => a * 31 + c.charCodeAt(0), 11);
   const L = stage.length;
   const farW = Math.ceil(L * 0.12 + 1400);
@@ -122,7 +122,7 @@ function NearProps({ id, width, color, seed }: { id: string; width: number; colo
 }
 
 export const GroundLayer = memo(function GroundLayer({ stage }: { stage: StageDef }) {
-  const th = THEMES[stage.id] ?? THEMES.dukou;
+  const th = THEMES[stage.theme ?? stage.id] ?? THEMES.dukou;
   const r = prng(stage.length);
   const W = stage.length + 400;
   const stones: React.ReactNode[] = [];

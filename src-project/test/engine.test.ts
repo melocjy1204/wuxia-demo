@@ -3,7 +3,8 @@ import {
   createInitialRun, pickDraftCard, draftPool, canPlace, insertIntoSlots, moveSlot, quickEquipSlot,
   previewSequenceCombos, rollDraftCards, rerollDraftCards, getRerollCost, getShopUpgradeCost,
   getRarityChanceForShopLevel, getTrueFormChance, refreshShop, upgradeShop, fuseManuals, forgetManual,
-  startStage, createStageWorld, finishStage, runStageHeadless, getStageDef, getMasteryMult
+  startStage, createStageWorld, finishStage, runStageHeadless, getStageDef, getMasteryMult,
+  generateRouteRow, enterNode, canDepart, currentRow, getNodeStage, ROUTE_ROWS, MAX_LIBRARY_SIZE, BAG_PAGE_SIZE
 } from '../src/engine';
 import { DATA } from '../src/data';
 import { SeededRng } from '../src/rng';
@@ -55,13 +56,14 @@ const casts = (evs: RtEvent[]) => evs.filter((e) => e.type === 'cast').map((e) =
 {
   const r = createInitialRun('start1');
   check('开局 背包为空、8 个空槽', r.library.length === 0 && r.slots.length === 8 && r.slots.every((s) => s === null));
-  check('开局 直接进入第一次三选一（start）', r.screen === 'draft' && r.draftRewardKind === 'start' && r.draftCards.length === 3 && r.draftQueue[0] === 'start' && r.shopLevel === 1);
+  check('开局 在营地，藏经阁里是第一次三选一（start）', r.screen === 'prep' && r.draftRewardKind === 'start' && r.draftCards.length === 3 && r.draftQueue[0] === 'start' && r.shopLevel === 1);
   check('开局 有启动银两，可刷新', r.gold === DATA.shop.startGold && r.gold >= getRerollCost(r.wins));
   check('开局 卡池只含入门招式', r.draftCards.every((c) => DATA.manuals.find((m) => m.id === c.id)!.starter) && draftPool('start').every((m) => m.starter && m.slot === 'move'));
   const r1 = pickDraftCard(r, r.draftCards[0].id);
-  check('开局 第一次选卡后仍是三选一（第二次）', r1.screen === 'draft' && r1.draftRewardKind === 'start' && r1.library.length === 1 && r1.draftQueue.length === 0);
+  check('开局 第一次选卡后仍是三选一（第二次）', r1.screen === 'prep' && r1.draftCards.length === 3 && r1.draftRewardKind === 'start' && r1.library.length === 1 && r1.draftQueue.length === 0);
   const r2 = pickDraftCard(r1, r1.draftCards[0].id);
-  check('开局 第二次选卡后进编排页，且不自动上阵', r2.screen === 'prep' && r2.library.length === 2 && r2.slots.every((s) => s === null));
+  check('开局 第二次选卡后藏经阁清空，且不自动上阵', r2.screen === 'prep' && r2.draftCards.length === 0 && r2.library.length === 2 && r2.slots.every((s) => s === null));
+  check('开局 未领完研习不能出发；领完可出发', !canDepart(r1) && canDepart(r2));
 }
 // ---------- 2. 类型槽 ----------
 {
@@ -178,7 +180,12 @@ function stageRun(seed: string, ids = ['tuna', 'chansi', 'youlong', 'kaishan', '
   const l = lib(ids);
   let s: Array<string | null> = DATA.slots.map(() => null);
   for (const m of l) s = quickEquipSlot(s, l, m.uid);
-  return startStage({ ...r, library: l, slots: s, screen: 'prep' });
+  return enterStageNode({ ...r, library: l, slots: s, screen: 'prep', draftCards: [], draftQueue: [] }, 'dukou');
+}
+/** 在当前路线行里选中某个副本节点并进入 */
+function enterStageNode(r: RunState, stageId: string): RunState {
+  const node = currentRow(r).find((n) => n.stage === stageId) ?? currentRow(r).find((n) => n.stage)!;
+  return enterNode(r, node.id)!.run;
 }
 {
   const sig = (seed: string) => { const { world } = runStageHeadless(stageRun(seed)); return JSON.stringify([world.t, world.hero.hp, world.gold, world.rng.getState(), world.stats]); };
@@ -211,7 +218,7 @@ function stageRun(seed: string, ids = ['tuna', 'chansi', 'youlong', 'kaishan', '
   const { outcome, world } = runStageHeadless(run0);
   const heal = Math.round(world.hero.hp + run0.maxHp * R.stageHeal);
   check('结算 过关调息回血（不超上限）、银两入账', outcome.run.hp === Math.max(1, Math.min(run0.maxHp, heal)) && outcome.run.gold === run0.gold + world.gold);
-  check('结算 关底研习 ×2 + 精英战利品', outcome.next === 'draft' && outcome.run.draftRewardKind === 'boss' && outcome.run.draftQueue.length === DATA.chapter.rewards.boss.draws - 1 + world.eliteLoot);
+  check('结算 关底研习 ×2 + 精英战利品', outcome.next === 'prep' && outcome.run.screen === 'prep' && outcome.run.draftCards.length === 3 && outcome.run.draftRewardKind === 'boss' && outcome.run.draftQueue.length === DATA.chapter.rewards.boss.draws - 1 + world.eliteLoot);
   const weak = runStageHeadless({ ...stageRun('weak', ['tuna']), hp: 5 });
   check('结算 气血归零 → 败北', weak.outcome.next === 'defeat' && weak.world.status === 'defeat');
   check('节奏 一个副本 10~60 秒', world.t > 10 && world.t < 60, world.t.toFixed(1));
@@ -297,7 +304,72 @@ function stageRun(seed: string, ids = ['tuna', 'chansi', 'youlong', 'kaishan', '
   const ff = fuseManuals(fuseSrc, 'u0', 'u1');
   check('融合 有真传则结果保留真传', !!ff && ff.library[0].trueForm === true && ff.library[0].level === 2);
 }
-check('数据 副本节点存在', !!getStageDef(0) && !!getStageDef(1) && !!getStageDef(3));
+// ---------- 11. 路线：自选中途、终局固定、流派倾向 ----------
+{
+  check('数据 路线 4 行，最后一行只有终局首领', ROUTE_ROWS === 4 && DATA.chapter.route[3].kinds.join() === 'boss');
+  check('数据 每本秘籍都有流派', DATA.manuals.every((m) => !!DATA.schools[m.school]));
+  check('数据 路线里的副本都存在', DATA.chapter.route.every((row) => (row.stages ?? []).every((s) => !!DATA.stages[s])));
+  const row0 = generateRouteRow('route1', 0, null);
+  check('路线 第一行 3 个副本、流派各不相同', row0.length === 3 && row0.every((n) => n.kind === 'fight' && !!n.stage) && new Set(row0.map((n) => n.school)).size === 3);
+  check('路线 同种子同行生成一致（确定性）', JSON.stringify(generateRouteRow('route1', 1, 'gang')) === JSON.stringify(generateRouteRow('route1', 1, 'gang')));
+  const row1 = generateRouteRow('route1', 1, 'gang');
+  check('路线 第二行含一个精英节点', row1.length === 3 && row1.filter((n) => n.kind === 'elite').length === 1);
+  const elite = row1.find((n) => n.kind === 'elite')!;
+  const es = getNodeStage(elite)!, base = DATA.stages[elite.stage!];
+  check('路线 精英节点把第一波杂兵换成精英', es.events.filter((e) => e.type === 'wave' && e.kind === 'elite').length === base.events.filter((e) => e.type === 'wave' && e.kind === 'elite').length + 1);
+  const row2 = generateRouteRow('route1', 2, 'ling');
+  check('路线 第三行是客栈 / 奇遇二选一', row2.length === 2 && row2.map((n) => n.kind).sort().join() === 'event,rest');
+  const finals = new Set(['a', 'b', 'c', 'd', 'e'].map((s) => JSON.stringify(generateRouteRow(s, 3, 'nei'))));
+  check('路线 终局首领与种子 / 倾向无关、固定为金刀寨', finals.size === 1 && generateRouteRow('a', 3, 'gang')[0].stage === 'jindao' && generateRouteRow('a', 3, null)[0].school === null);
+  // keepSchoolChance：多种子统计，第一个节点保持当前流派约 50%+（其余随机时也可能撞上）
+  let keep = 0;
+  for (let i = 0; i < 400; i++) if (generateRouteRow(`k${i}`, 1, 'nei').some((n) => n.school === 'nei')) keep++;
+  check('路线 下一行总有一个节点保持当前流派（3 选时）', keep === 400);
+
+  // 选择节点 → 设定倾向；副本结束推进到下一行，奖励偏向该流派
+  const base0 = createInitialRun('route2');
+  const r0: RunState = { ...base0, library: lib(['luohan']), slots: quickEquipSlot(DATA.slots.map(() => null), lib(['luohan']), 'u0'), draftCards: [], draftQueue: [] };
+  const gangNode = currentRow(r0).find((n) => n.school === 'gang')!;
+  const entered = enterNode(r0, gangNode.id)!;
+  check('路线 选择副本节点 → 进入副本并设定流派倾向', entered.effect === 'stage' && entered.run.screen === 'stage' && entered.run.school === 'gang' && getStageDef(entered.run)?.id === gangNode.stage);
+  check('路线 未选节点时无法开打（getStageDef 为空）', getStageDef(r0) === null);
+  // 客栈 / 奇遇
+  const atRow2: RunState = { ...r0, nodeIndex: 2, route: [row0, row1, row2], school: 'ling' };
+  const rest = enterNode({ ...atRow2, hp: 10 }, row2.find((n) => n.kind === 'rest')!.id)!;
+  check('路线 客栈回复 40% 气血并推进到终局行', rest.effect === 'rest' && rest.run.hp === 10 + Math.floor(atRow2.maxHp * 0.4) && rest.run.nodeIndex === 3 && rest.run.route[3][0].kind === 'boss');
+  const ev = enterNode(atRow2, row2.find((n) => n.kind === 'event')!.id)!;
+  check('路线 奇遇给银两 + 一次三选一', ev.effect === 'event' && ev.run.gold === atRow2.gold + DATA.chapter.rewards.event.gold && ev.run.draftCards.length === 3 && ev.run.draftRewardKind === 'event' && ev.run.nodeIndex === 3);
+  check('路线 有待领取研习时不能再出发', !canDepart(ev.run) && enterNode(ev.run, ev.run.route[3][0].id) === null);
+
+  // 倾向的统计效果：同等级下，选中流派的秘籍出现比例明显更高
+  const countSchool = (school: 'gang' | 'ling' | 'nei' | null, target: string) => {
+    let hit = 0, all = 0, st = 777;
+    for (let i = 0; i < 3000; i++) {
+      const { cards, nextRngState } = rollDraftCards(3, null, st, DATA.manuals, school);
+      st = nextRngState;
+      for (const c of cards) { all++; if (DATA.manuals.find((m) => m.id === c.id)!.school === target) hit++; }
+    }
+    return hit / all;
+  };
+  const neutral = countSchool(null, 'ling'), biased = countSchool('ling', 'ling');
+  // 华山秘籍都是良品以上：低等级藏经阁里倾向受品阶限制，按相对提升判断
+  check('倾向 选华山后华山秘籍占比显著提高（≥1.35×）', biased > neutral * 1.35, `${(neutral * 100).toFixed(1)}% → ${(biased * 100).toFixed(1)}%`);
+  for (const s of ['gang', 'nei'] as const) {
+    const n0 = countSchool(null, s), n1 = countSchool(s, s);
+    check(`倾向 选${DATA.schools[s].name}后该派占比显著提高`, n1 > n0 + 0.12, `${(n0 * 100).toFixed(1)}% → ${(n1 * 100).toFixed(1)}%`);
+  }
+  check('倾向 开局两次选功不受倾向影响（只含入门招式）', createInitialRun('x').draftCards.every((c) => DATA.manuals.find((m) => m.id === c.id)!.starter));
+
+  // 终局首领打完 → 通关
+  const finalRun: RunState = { ...stageRun('final', ['chansi', 'youlong', 'kaishan', 'luohan', 'lianhuan', 'huifeng', 'jiuyang', 'lingbo']), stage: null, screen: 'prep', nodeIndex: 3, route: [row0, row1, row2, generateRouteRow('final', 3, null)] };
+  const fr = enterNode({ ...finalRun, hp: 999, maxHp: 999 }, finalRun.route[3][0].id)!;
+  const fo = runStageHeadless(fr.run).outcome;
+  check('终局 打赢金刀寨 → victory', fr.effect === 'stage' && getStageDef(fr.run)?.id === 'jindao' && fo.next === 'victory' && fo.run.screen === 'victory');
+  check('背包 上限 24、每页 16 格', MAX_LIBRARY_SIZE === 24 && BAG_PAGE_SIZE === 16);
+  // 没有待领取时提升藏经阁不会凭空出卡
+  const up = upgradeShop({ ...r0, gold: 999 })!;
+  check('藏经阁 空置时可升级，不凭空出卡', up.shopLevel === 2 && up.draftCards.length === 0);
+}
 void simulateWorld;
 
 for (const l of results) console.log(l);

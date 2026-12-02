@@ -59,6 +59,8 @@ export interface ManualDef {
   slot: SlotType;
   /** 可出现在开局三选一 */
   starter?: boolean;
+  /** 所属流派（路线倾向会提高同派秘籍的出现率） */
+  school: School;
   passive?: PassiveDef;
   heavy: boolean;
   cost: number;
@@ -151,15 +153,31 @@ export interface StageDef {
   id: string;
   name: string;
   sub: string;
+  /** 背景主题（Backdrop.THEMES 的键），缺省用 id */
+  theme?: string;
   length: number; // 世界宽度（px）
   events: StageEventDef[];
 }
 
-export type NodeKind = 'stage' | 'rest';
+/** 流派倾向（≈ Dwarves Biome）：选了哪条路，之后藏经阁就偏向哪一派的秘籍 */
+export type School = 'gang' | 'ling' | 'nei';
 
-export interface ChapterNodeDef {
-  kind: NodeKind;
+/** 路线节点类型（≈ Dwarves 战斗卡 / 精英 / 宝藏卡；终局首领固定，≈ Raid Boss） */
+export type RouteNodeKind = 'fight' | 'elite' | 'rest' | 'event' | 'boss';
+
+/** 一行路线的生成规则：从 stages 池里抽 choices 个节点，类型从 kinds 里按顺序取 */
+export interface RouteRowDef {
+  choices: number;
+  kinds: RouteNodeKind[];
+  stages?: string[];
+}
+
+export interface RouteNode {
+  id: string;
+  row: number;
+  kind: RouteNodeKind;
   stage?: string;
+  school: School | null;
 }
 
 /** 副本内进度：HP 记在 RunState.hp；内力、蓄势槽跨波次保留 */
@@ -181,7 +199,10 @@ export interface ManualInstance {
   trueForm?: boolean;
 }
 
-export type Screen = 'title' | 'map' | 'prep' | 'stage' | 'draft' | 'victory';
+/** prep = 营地（底部功能页切换）；stage = 副本实时战斗；victory = 通关 */
+export type Screen = 'prep' | 'stage' | 'victory';
+
+export type DraftKind = 'start' | 'elite' | 'boss' | 'event';
 
 export interface DraftCard {
   id: string;
@@ -194,8 +215,14 @@ export interface RunState {
   seed: string;
   rngState: number;
   screen: Screen;
-  nodeIndex: number; // 0..7
-  completedNodes: boolean[];
+  /** 当前路线行（0..rows-1）；最后一行是固定的终局首领 */
+  nodeIndex: number;
+  /** 已生成的路线行（≈ Dwarves 每张战斗卡各自保存随机状态：进入新一行时按种子生成） */
+  route: RouteNode[][];
+  /** 每行选中的节点 id */
+  routePick: Array<string | null>;
+  /** 当前流派倾向（≈ MainManager.currentBiome），null = 不偏 */
+  school: School | null;
   hp: number;
   maxHp: number;
   maxQi: number;
@@ -215,9 +242,9 @@ export interface RunState {
   // Draft screen state
   draftCards: DraftCard[];
   draftRerolls: number;
-  draftRewardKind: 'start' | 'elite' | 'boss';
-  /** 副本结束后还待领取的三选一（关底一次 + 每个精英一次）。副本内不抽卡、不改套路。 */
-  draftQueue: Array<'start' | 'elite' | 'boss'>;
+  draftRewardKind: DraftKind;
+  /** 还待领取的三选一（开局两次；关底两次 + 每个精英一次；奇遇一次）。副本内不抽卡、不改套路。 */
+  draftQueue: DraftKind[];
   stage: StageProgress | null;
 }
 

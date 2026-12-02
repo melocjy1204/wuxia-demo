@@ -64,10 +64,10 @@ interface Delayed { at: number; e: RtEvent }
 const STYLE_COLOR: Record<string, string> = { sword: '#bae6fd', palm: '#fbbf24', fist: '#fb923c', finger: '#67e8f9', leg: '#c084fc', inner: '#5eead4', light: '#e0f2fe', true: '#fde047' };
 
 export function RealtimeStage({ run, onEnd, onQuit }: { run: RunState; onEnd: (o: StageOutcome) => void; onQuit: () => void }) {
-  const stage = getStageDef(run.nodeIndex)!;
+  const stage = getStageDef(run)!;
   const waves = useMemo(() => stageWaves(stage), [stage]);
   const layers = useMemo(() => buildBackdrop(stage), [stage]);
-  const theme = THEMES[stage.id] ?? THEMES.dukou;
+  const theme = THEMES[stage.theme ?? stage.id] ?? THEMES.dukou;
   const [world] = useState<World>(() => createStageWorld(run));
   const libMap = useMemo(() => new Map(run.library.map((m) => [m.uid, m])), [run.library]);
   const slots = run.slots.map((u) => (u ? libMap.get(u) ?? null : null));
