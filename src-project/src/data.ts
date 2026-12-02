@@ -26,6 +26,16 @@ export const DATA: {
     slot: Record<SlotType, string>;
     intent: Record<string, string>;
   };
+  /** 藏经阁（三选一商店）参数：结构对齐 Dwarves 商店，金额按本局银两缩放 */
+  shop: {
+    startGold: number;
+    maxLevel: number;
+    rerollBase: number;
+    rerollPerWin: number;
+    trueFormBase: number;
+    trueFormPerLevel: number;
+    trueFormCap: number;
+  };
 } = {
   manuals: [
     { id: 'tuna', name: '吐纳诀', phase: 'art', style: 'inner', slot: 'move', heavy: false, cost: 0, rarity: 1, effects: [{ op: 'qi', value: 3 }], desc: '回复 3 点内力。', windup: 260, recover: 140, range: 0, knock: 0 },
@@ -144,7 +154,7 @@ export const DATA: {
     critRate: 0.1,
     critMult: 2,
     comboWindow: 2.4,
-    stageHeal: 0.35,
+    stageHeal: 0.22,
     comboDmgPerStack: 0.05,
     comboDmgCap: 1,
     hitCancel: 0.6,
@@ -170,7 +180,7 @@ export const DATA: {
     bossIntro: 2.4,
     phaseRoar: 0.6,
     bulletTime: 1.2,
-    enemyDmgScale: 0.9
+    enemyDmgScale: 1.15
   },
   chapter: {
     name: '风陵渡',
@@ -193,6 +203,17 @@ export const DATA: {
     rarity: { '1': '凡品', '2': '良品', '3': '上品' },
     slot: { move: '招式', neigong: '内功', qinggong: '轻功' },
     intent: { attack: '攻击', defend: '防御', charge: '蓄力', drain: '削内力' }
+  },
+  shop: {
+    startGold: 16,
+    maxLevel: 6,
+    // ≈ MainManager.GetCurrentRerollCosts：14+2×(level−1)，底数按局内经济缩小为 8
+    rerollBase: 8,
+    rerollPerWin: 2,
+    // 藏经阁等级提高真传出现率（独立掷骰，与品阶分开）
+    trueFormBase: 0.06,
+    trueFormPerLevel: 0.08,
+    trueFormCap: 0.45
   }
 };
 

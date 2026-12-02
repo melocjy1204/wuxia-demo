@@ -89,7 +89,7 @@ export function secondaryStats(slots: Array<ManualInstance | null>): SecondarySt
     const m = MANUAL_MAP[inst.id];
     const layout = DATA.slots[i];
     if (!m?.passive || !layout || !layout.unlocked || layout.type !== m.slot) return;
-    const lv = 1 + (inst.level - 1) * 0.5;
+    const lv = 1 + (inst.level - 1) * 0.5 + (inst.trueForm ? 0.5 : 0);
     const p = m.passive;
     s.maxQi += Math.round((p.maxQi ?? 0) * lv);
     s.qiRegen += (p.qiRegen ?? 0) * lv;
@@ -538,7 +538,7 @@ function resolveManual(w: World, slot: number): boolean {
   const isOpener = isAttack && h.passAttacks === 0;
   if (isAttack) h.passAttacks++;
   const linkMult = manual.phase === 'link' && preCombo === 0 ? 0.5 : 1;
-  const masteryExtra = (inst.level - 1) * 0.5;
+  const masteryExtra = (inst.level - 1) * 0.5 + (inst.trueForm ? 0.5 : 0);
   const masteryMult = 1 + masteryExtra;
   const hasDamage = manual.effects.some((e) => e.op === 'damage');
   const usedFocus = hasDamage && hasBuff(w.hero.status, 'focus');

@@ -177,6 +177,8 @@ export interface ManualInstance {
   uid: string;
   id: string;
   level: 1 | 2 | 3;
+  /** 真传：强化版；普通秘籍没有版次标签 */
+  trueForm?: boolean;
 }
 
 export type Screen = 'title' | 'map' | 'prep' | 'stage' | 'draft' | 'victory';
@@ -184,6 +186,8 @@ export type Screen = 'title' | 'map' | 'prep' | 'stage' | 'draft' | 'victory';
 export interface DraftCard {
   id: string;
   locked: boolean;
+  /** 真传：强化版；普通无标签 */
+  trueForm?: boolean;
 }
 
 export interface RunState {
@@ -196,6 +200,8 @@ export interface RunState {
   maxHp: number;
   maxQi: number;
   gold: number;
+  /** 藏经阁等级（≈ Dwarves shopTier，开局 1）：提高高品阶与真传出现率 */
+  shopLevel: number;
   /** 已解锁槽数（DATA.slots 里 unlocked 的个数；demo 全开 = 8） */
   slotsCount: number;
   library: ManualInstance[];
@@ -211,7 +217,7 @@ export interface RunState {
   draftRerolls: number;
   draftRewardKind: 'start' | 'elite' | 'boss';
   /** 副本结束后还待领取的三选一（关底一次 + 每个精英一次）。副本内不抽卡、不改套路。 */
-  draftQueue: Array<'elite' | 'boss'>;
+  draftQueue: Array<'start' | 'elite' | 'boss'>;
   stage: StageProgress | null;
 }
 

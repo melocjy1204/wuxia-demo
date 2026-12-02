@@ -10,23 +10,17 @@ export const LOCK_COST = 8;
 export const FORGET_REFUND = 5;
 export const SKIP_BONUS = 5;
 
-const RARITY_BASE_WEIGHT: Record<number, number> = {
-  1: 60,
-  2: 30,
-  3: 10
-};
-
 /** 开局三选一的候选池：data 里标了 starter 的攻击招（单独一本也能打） */
 export function draftPool(kind: 'start' | 'elite' | 'boss'): ManualDef[] {
   if (kind === 'start') return DATA.manuals.filter((m) => m.starter);
   return DATA.manuals;
 }
 
-/** 开局：不预置任何秘籍 —— 先三选一，选完直接进编排页，拖进招式槽后「开战」 */
+/** 开局：不预置任何秘籍 —— 连续两次三选一，再进编排页，拖进招式槽后「开战」 */
 export function createInitialRun(seed: string): RunState {
   const cleanSeed = seed.trim() || '123456';
   const rs = hashSeed(cleanSeed);
-  const { cards, nextRngState } = rollDraftCards(0, null, rs, draftPool('start'));
+  const { cards, nextRngState } = rollDraftCards(1, null, rs, draftPool('start'));
   return {
     seed: cleanSeed,
     rngState: nextRngState,
@@ -36,7 +30,8 @@ export function createInitialRun(seed: string): RunState {
     hp: 50,
     maxHp: 50,
     maxQi: 10,
-    gold: 0,
+    gold: DATA.shop.startGold,
+    shopLevel: 1,
     slotsCount: DATA.slots.filter((s) => s.unlocked).length,
     library: [],
     slots: DATA.slots.map(() => null),
@@ -48,17 +43,18 @@ export function createInitialRun(seed: string): RunState {
     draftCards: cards,
     draftRerolls: 0,
     draftRewardKind: 'start',
-    draftQueue: [],
+    draftQueue: ['start'],
     stage: null
   };
 }
 
-export function getMasteryMult(level: 1 | 2 | 3): number {
-  return 1 + (level - 1) * 0.5;
+/** 功力：每升一级 +50%；真传再 +50%（相当于多一级） */
+export function getMasteryExtra(level: 1 | 2 | 3, trueForm = false): number {
+  return (level - 1) * 0.5 + (trueForm ? 0.5 : 0);
 }
 
-export function getMasteryExtra(level: 1 | 2 | 3): number {
-  return (level - 1) * 0.5;
+export function getMasteryMult(level: 1 | 2 | 3, trueForm = false): number {
+  return 1 + getMasteryExtra(level, trueForm);
 }
 
 /** 江湖传闻：藏经阁中拥有该绝学配方里 >= 2 种不同 id */
@@ -106,30 +102,77 @@ export function previewSequenceCombos(
   return triggered;
 }
 
-export function getRerollCost(wins: number, rerollsThisDraft: number): number {
-  return 6 + 2 * wins + 4 * rerollsThisDraft;
+/**
+ * 刷新藏经阁花费（≈ MainManager.GetCurrentRerollCosts + CardDeck.GetRerollCost）
+ * 原式 14+2×(level−1)；本局用已胜场数代替关卡等级，底数缩为 8。
+ */
+export function getRerollCost(wins: number): number {
+  return DATA.shop.rerollBase + DATA.shop.rerollPerWin * wins;
 }
 
-function weightedPickManual(
-  pool: ManualDef[],
-  rarityBonus: number,
-  rng: SeededRng
-): ManualDef {
-  const weights = pool.map(
-    (m) => RARITY_BASE_WEIGHT[m.rarity] * (1 + rarityBonus * (m.rarity - 1))
-  );
-  const total = weights.reduce((a, b) => a + b, 0);
-  let r = rng.rng() * total;
-  for (let i = 0; i < pool.length; i++) {
-    r -= weights[i];
-    if (r <= 0) return pool[i];
+/**
+ * 提升藏经阁等级花费（≈ ItemUpgradeButton.GetNextShopTierCost）
+ * 原式 1→800、2→1200、3→2000、4→3500，其后 ((t+2)^1.8 − 5(t+1) + 3)×1000。
+ * 按局内银两约 ÷32。
+ */
+export function getShopUpgradeCost(shopLevel: number): number {
+  switch (shopLevel) {
+    case 1: return 25;
+    case 2: return 38;
+    case 3: return 63;
+    case 4: return 109;
+    default: {
+      const t = Math.max(5, shopLevel);
+      return Math.max(120, Math.round(((t + 2) ** 1.8 - 5 * (t + 1) + 3) * (1000 / 32)));
+    }
   }
-  return pool[pool.length - 1];
+}
+
+/**
+ * 品阶累计阈值 0–100（≈ ItemHelpers.GetRarityChanceForShopTier）
+ * shang：掷出 < shang 为上品；< liang 为良品；其余凡品。
+ * 高等级同时解锁更高品阶（1 级无上品，2 级起出现上品）。
+ */
+export function getRarityChanceForShopLevel(level: number): { shang: number; liang: number } {
+  const t = Math.max(1, level);
+  const shang = t <= 1 ? 0 : Math.min(40, 4 * (t - 1));
+  const liang = Math.min(85, shang + 14 + 10 * (t - 1));
+  return { shang, liang };
+}
+
+/** 真传独立概率（0–1），随藏经阁等级上升 */
+export function getTrueFormChance(level: number): number {
+  const t = Math.max(1, level);
+  return Math.min(DATA.shop.trueFormCap, DATA.shop.trueFormBase + DATA.shop.trueFormPerLevel * (t - 1));
+}
+
+/** 掷品阶（≈ ItemHelpers.GetRarityForShopTier：先高等级） */
+export function rollRarityForShopLevel(rng: SeededRng, level: number): 1 | 2 | 3 {
+  const { shang, liang } = getRarityChanceForShopLevel(level);
+  const roll = rng.rng() * 100;
+  if (roll < shang) return 3;
+  if (roll < liang) return 2;
+  return 1;
+}
+
+/** 本轮藏经阁用于掷骰的有效等级：藏经阁等级 + 关底/精英的稀有度加成 */
+export function shopOddsLevel(run: RunState): number {
+  const bonus = DATA.chapter.rewards[run.draftRewardKind]?.rarity_bonus ?? 0;
+  return run.shopLevel + bonus;
+}
+
+function pickManualOfRarity(pool: ManualDef[], rarity: 1 | 2 | 3, usedIds: Set<string>, rng: SeededRng): ManualDef | null {
+  const unused = pool.filter((m) => !usedIds.has(m.id));
+  if (!unused.length) return null;
+  let cands = unused.filter((m) => m.rarity === rarity);
+  if (!cands.length) cands = unused.filter((m) => m.rarity <= rarity);
+  if (!cands.length) cands = unused;
+  return cands[Math.floor(rng.rng() * cands.length)] ?? null;
 }
 
 export function rollDraftCards(
-  rarityBonus: number,
-  lockedCardId: string | null,
+  shopLevel: number,
+  locked: DraftCard | null,
   rngState: number,
   pool: ManualDef[] = DATA.manuals
 ): { cards: DraftCard[]; nextRngState: number } {
@@ -137,16 +180,18 @@ export function rollDraftCards(
   const cards: DraftCard[] = [];
   const usedIds = new Set<string>();
 
-  if (lockedCardId && MANUAL_MAP[lockedCardId]) {
-    cards.push({ id: lockedCardId, locked: true });
-    usedIds.add(lockedCardId);
+  if (locked && MANUAL_MAP[locked.id]) {
+    cards.push({ id: locked.id, locked: true, trueForm: !!locked.trueForm });
+    usedIds.add(locked.id);
   }
 
   while (cards.length < 3) {
-    const remaining = pool.filter((m) => !usedIds.has(m.id));
-    const picked = weightedPickManual(remaining, rarityBonus, rng);
+    const rarity = rollRarityForShopLevel(rng, shopLevel);
+    const picked = pickManualOfRarity(pool, rarity, usedIds, rng);
+    if (!picked) break;
     usedIds.add(picked.id);
-    cards.push({ id: picked.id, locked: false });
+    const trueForm = rng.chance(getTrueFormChance(shopLevel));
+    cards.push({ id: picked.id, locked: false, trueForm });
   }
 
   return { cards, nextRngState: rng.getState() };
@@ -154,12 +199,49 @@ export function rollDraftCards(
 
 export function rerollDraftCards(
   currentCards: DraftCard[],
-  rarityBonus: number,
+  shopLevel: number,
   rngState: number,
   pool: ManualDef[] = DATA.manuals
 ): { cards: DraftCard[]; nextRngState: number } {
   const locked = currentCards.find((c) => c.locked) ?? null;
-  return rollDraftCards(rarityBonus, locked ? locked.id : null, rngState, pool);
+  return rollDraftCards(shopLevel, locked, rngState, pool);
+}
+
+/** 花钱刷新当前三选一（≈ CardDeck.ReduceGoldAndReroll / RerollButton） */
+export function refreshShop(run: RunState): RunState | null {
+  const cost = getRerollCost(run.wins);
+  if (run.gold < cost) return null;
+  const { cards, nextRngState } = rerollDraftCards(
+    run.draftCards,
+    shopOddsLevel(run),
+    run.rngState,
+    draftPool(run.draftRewardKind)
+  );
+  return {
+    ...run,
+    gold: run.gold - cost,
+    rngState: nextRngState,
+    draftCards: cards,
+    draftRerolls: run.draftRerolls + 1
+  };
+}
+
+/**
+ * 花钱提升藏经阁等级，并免费刷新当前报价
+ * （≈ ItemUpgradeButton.UpgradeShop：shopTier+=1，再 ReduceGoldAndReroll(0)）
+ */
+export function upgradeShop(run: RunState): RunState | null {
+  if (run.shopLevel >= DATA.shop.maxLevel) return null;
+  const cost = getShopUpgradeCost(run.shopLevel);
+  if (run.gold < cost) return null;
+  const next: RunState = { ...run, gold: run.gold - cost, shopLevel: run.shopLevel + 1 };
+  const { cards, nextRngState } = rerollDraftCards(
+    next.draftCards,
+    shopOddsLevel(next),
+    next.rngState,
+    draftPool(next.draftRewardKind)
+  );
+  return { ...next, rngState: nextRngState, draftCards: cards };
 }
 
 export function fuseManuals(
@@ -180,12 +262,13 @@ export function fuseManuals(
   const keepUid = !aEquipped && bEquipped ? uidB : uidA;
   const dropUid = keepUid === uidA ? uidB : uidA;
   const newLevel = Math.min(3, maxLv + 1) as 1 | 2 | 3;
+  const trueForm = !!(a.trueForm || b.trueForm);
 
   return {
     ...run,
     library: run.library
       .filter((m) => m.uid !== dropUid)
-      .map((m) => (m.uid === keepUid ? { ...m, level: newLevel } : m)),
+      .map((m) => (m.uid === keepUid ? { ...m, level: newLevel, trueForm } : m)),
     slots: run.slots.map((s) => (s === dropUid ? null : s))
   };
 }
@@ -290,7 +373,8 @@ export function openDraft(run: RunState): RunState {
   const [kind, ...rest] = run.draftQueue;
   if (!kind) return { ...run, nodeIndex: run.nodeIndex + 1, screen: 'map' };
   const reward = DATA.chapter.rewards[kind];
-  const { cards, nextRngState } = rollDraftCards(reward.rarity_bonus, run.lockedCardId, run.rngState, draftPool(kind));
+  const odds = run.shopLevel + (reward.rarity_bonus ?? 0);
+  const { cards, nextRngState } = rollDraftCards(odds, null, run.rngState, draftPool(kind));
   return {
     ...run,
     rngState: nextRngState,
@@ -298,21 +382,25 @@ export function openDraft(run: RunState): RunState {
     draftRerolls: 0,
     draftRewardKind: kind,
     draftQueue: rest,
+    lockedCardId: null,
     screen: 'draft'
   };
 }
 
-/** 抽卡（选/跳过）之后：还有待领的研习就继续抽，否则回地图 */
+/** 抽卡（选/跳过）之后：开局要连抽两次才进编排页；否则继续队列或回地图 */
 export function afterDraft(run: RunState): RunState {
-  // 开局三选一之后直接进编排页（第一站），由玩家拖秘籍进槽再开战
-  if (run.draftRewardKind === 'start') return { ...run, screen: 'prep', draftCards: [], draftRewardKind: 'elite' };
+  if (run.draftRewardKind === 'start') {
+    if (run.draftQueue[0] === 'start') return openDraft(run);
+    return { ...run, screen: 'prep', draftCards: [], draftRewardKind: 'elite' };
+  }
   return openDraft(run);
 }
 
-/** 选一张秘籍：入藏经阁（不自动上阵，由玩家在编排页拖进对应类型的槽） */
+/** 选一张秘籍：收入背包（不自动上阵，由玩家在编排页拖进对应类型的槽） */
 export function pickDraftCard(run: RunState, cardId: string): RunState {
   if (run.library.length >= MAX_LIBRARY_SIZE) return run;
-  const newInst: ManualInstance = { uid: `m_${run.nextUid}`, id: cardId, level: 1 };
+  const card = run.draftCards.find((c) => c.id === cardId);
+  const newInst: ManualInstance = { uid: `m_${run.nextUid}`, id: cardId, level: 1, trueForm: !!card?.trueForm };
   return afterDraft({
     ...run,
     library: [...run.library, newInst],

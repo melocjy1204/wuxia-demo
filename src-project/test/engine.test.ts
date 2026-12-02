@@ -1,8 +1,9 @@
 // 实时战斗引擎验收测试。运行：npm test
 import {
   createInitialRun, pickDraftCard, draftPool, canPlace, insertIntoSlots, moveSlot, quickEquipSlot,
-  previewSequenceCombos, rollDraftCards, rerollDraftCards, getRerollCost, fuseManuals, forgetManual,
-  startStage, createStageWorld, finishStage, runStageHeadless, getStageDef
+  previewSequenceCombos, rollDraftCards, rerollDraftCards, getRerollCost, getShopUpgradeCost,
+  getRarityChanceForShopLevel, getTrueFormChance, refreshShop, upgradeShop, fuseManuals, forgetManual,
+  startStage, createStageWorld, finishStage, runStageHeadless, getStageDef, getMasteryMult
 } from '../src/engine';
 import { DATA } from '../src/data';
 import { SeededRng } from '../src/rng';
@@ -50,14 +51,17 @@ function runFor(w: World, secs: number, stopWhen?: (e: RtEvent, w: World) => boo
 }
 const casts = (evs: RtEvent[]) => evs.filter((e) => e.type === 'cast').map((e) => e.id);
 
-// ---------- 1. 开局：不预装，三选一 → 编排页 ----------
+// ---------- 1. 开局：不预装，连续两次三选一 → 编排页 ----------
 {
   const r = createInitialRun('start1');
-  check('开局 藏经阁为空、8 个空槽', r.library.length === 0 && r.slots.length === 8 && r.slots.every((s) => s === null));
-  check('开局 直接进入三选一（start）', r.screen === 'draft' && r.draftRewardKind === 'start' && r.draftCards.length === 3);
+  check('开局 背包为空、8 个空槽', r.library.length === 0 && r.slots.length === 8 && r.slots.every((s) => s === null));
+  check('开局 直接进入第一次三选一（start）', r.screen === 'draft' && r.draftRewardKind === 'start' && r.draftCards.length === 3 && r.draftQueue[0] === 'start' && r.shopLevel === 1);
+  check('开局 有启动银两，可刷新', r.gold === DATA.shop.startGold && r.gold >= getRerollCost(r.wins));
   check('开局 卡池只含入门招式', r.draftCards.every((c) => DATA.manuals.find((m) => m.id === c.id)!.starter) && draftPool('start').every((m) => m.starter && m.slot === 'move'));
-  const r2 = pickDraftCard(r, r.draftCards[0].id);
-  check('开局 选卡后直接进编排页，且不自动上阵', r2.screen === 'prep' && r2.library.length === 1 && r2.slots.every((s) => s === null));
+  const r1 = pickDraftCard(r, r.draftCards[0].id);
+  check('开局 第一次选卡后仍是三选一（第二次）', r1.screen === 'draft' && r1.draftRewardKind === 'start' && r1.library.length === 1 && r1.draftQueue.length === 0);
+  const r2 = pickDraftCard(r1, r1.draftCards[0].id);
+  check('开局 第二次选卡后进编排页，且不自动上阵', r2.screen === 'prep' && r2.library.length === 2 && r2.slots.every((s) => s === null));
 }
 // ---------- 2. 类型槽 ----------
 {
@@ -214,17 +218,84 @@ function stageRun(seed: string, ids = ['tuna', 'chansi', 'youlong', 'kaishan', '
 }
 // ---------- 10. 抽卡 / 融合 / 遗忘（沿用） ----------
 {
-  const { cards, nextRngState } = rollDraftCards(0, null, 123);
+  const { cards, nextRngState } = rollDraftCards(1, null, 123);
   check('抽卡 三张不重复', cards.length === 3 && new Set(cards.map((c) => c.id)).size === 3);
   const locked = { ...cards[0], locked: true };
-  const rr = rerollDraftCards([locked, cards[1], cards[2]], 0, nextRngState);
-  check('抽卡 重抽不替换锁定卡', rr.cards[0].id === locked.id);
-  check('抽卡 重抽价随胜场上涨', getRerollCost(1, 0) < getRerollCost(3, 0) || getRerollCost(1, 1) > getRerollCost(1, 0));
+  const rr = rerollDraftCards([locked, cards[1], cards[2]], 1, nextRngState);
+  check('抽卡 重抽不替换锁定卡', rr.cards[0].id === locked.id && rr.cards[0].trueForm === locked.trueForm);
+  check('抽卡 重抽价随胜场上涨、同场不叠加', getRerollCost(1) < getRerollCost(3) && getRerollCost(1) === DATA.shop.rerollBase + DATA.shop.rerollPerWin);
   const r = { ...createInitialRun('f'), library: lib(['luohan', 'luohan']), slots: ['u0', null, null, null, null, null, null, null] };
   const f = fuseManuals(r, 'u0', 'u1');
   check('融合 同名融合成 Lv2', !!f && f.library.length === 1 && f.library[0].level === 2);
   const g = forgetManual(r, 'u0');
   check('遗忘 +5 银两且卸下', g.gold === r.gold + 5 && !g.slots.includes('u0'));
+}
+
+// ---------- 11. 藏经阁刷新 / 升级 / 真传 ----------
+{
+  const a = createInitialRun('shop-seed');
+  const b = createInitialRun('shop-seed');
+  check('刷新 同种子开局报价一致', a.draftCards.map((c) => `${c.id}:${!!c.trueForm}`).join() === b.draftCards.map((c) => `${c.id}:${!!c.trueForm}`).join());
+  const a1 = refreshShop(a)!;
+  const b1 = refreshShop(b)!;
+  check('刷新 扣银两且报价改变', a1.gold === a.gold - getRerollCost(a.wins) && a1.draftCards.map((c) => `${c.id}:${!!c.trueForm}`).join() !== a.draftCards.map((c) => `${c.id}:${!!c.trueForm}`).join());
+  check('刷新 同种子刷新结果确定', a1.draftCards.map((c) => `${c.id}:${!!c.trueForm}`).join() === b1.draftCards.map((c) => `${c.id}:${!!c.trueForm}`).join());
+  const broke = refreshShop({ ...a, gold: getRerollCost(a.wins) - 1 });
+  check('刷新 银两不足则失败', broke === null);
+
+  const rich = { ...createInitialRun('up1'), gold: 200 };
+  const up = upgradeShop(rich)!;
+  check('升级 扣费且等级 +1', up.shopLevel === rich.shopLevel + 1 && up.gold === rich.gold - getShopUpgradeCost(rich.shopLevel));
+  check('升级 同时免费刷新报价', up.draftCards.map((c) => `${c.id}:${!!c.trueForm}`).join() !== rich.draftCards.map((c) => `${c.id}:${!!c.trueForm}`).join() || up.rngState !== rich.rngState);
+  check('升级 花费随等级上升', getShopUpgradeCost(1) < getShopUpgradeCost(2) && getShopUpgradeCost(2) < getShopUpgradeCost(3));
+  check('升级 满级不可再升', upgradeShop({ ...up, shopLevel: DATA.shop.maxLevel, gold: 9999 }) === null);
+
+  const lv1 = getRarityChanceForShopLevel(1);
+  const lv4 = getRarityChanceForShopLevel(4);
+  check('品阶 1 级无上品，高等级上品与良品上升', lv1.shang === 0 && lv4.shang > lv1.shang && lv4.liang > lv1.liang);
+  check('真传 概率随藏经阁等级上升', getTrueFormChance(1) < getTrueFormChance(3) && getTrueFormChance(3) < getTrueFormChance(5));
+
+  const sample = (level: number, n: number) => {
+    let state = 4242 + level;
+    let tf = 0, shang = 0;
+    for (let i = 0; i < n; i++) {
+      const rolled = rollDraftCards(level, null, state);
+      state = rolled.nextRngState;
+      for (const c of rolled.cards) {
+        if (c.trueForm) tf++;
+        if (DATA.manuals.find((m) => m.id === c.id)!.rarity === 3) shang++;
+      }
+    }
+    return { tf, shang };
+  };
+  const s1 = sample(1, 80);
+  const s5 = sample(5, 80);
+  check('真传 高等级出现更多', s5.tf > s1.tf, `lv1=${s1.tf} lv5=${s5.tf}`);
+  check('上品 1 级几乎没有、5 级更多', s1.shang === 0 && s5.shang > s1.shang, `lv1=${s1.shang} lv5=${s5.shang}`);
+
+  const normal = lib(['luohan']);
+  const zhen = [{ uid: 'u0', id: 'luohan', level: 1 as const, trueForm: true }];
+  const dmgOf = (library: ManualInstance[]) => {
+    const w = dummyWorld(['luohan']);
+    w.h.slots = [library[0], null, null, null, null, null, null, null];
+    const evs = runFor(w, 4);
+    return w.stats.dmgDealt;
+  };
+  const dn = dmgOf(normal);
+  const dz = dmgOf(zhen);
+  check('真传 伤害高于普通同级', dz > dn, `normal=${dn} true=${dz}`);
+  check('真传 功力倍率等于普通升一级', getMasteryMult(1, true) === getMasteryMult(2, false) && getMasteryMult(1, false) === 1);
+
+  const fuseSrc = {
+    ...createInitialRun('fuse-tf'),
+    library: [
+      { uid: 'u0', id: 'luohan', level: 1 as const, trueForm: true },
+      { uid: 'u1', id: 'luohan', level: 1 as const }
+    ],
+    slots: ['u0', null, null, null, null, null, null, null]
+  };
+  const ff = fuseManuals(fuseSrc, 'u0', 'u1');
+  check('融合 有真传则结果保留真传', !!ff && ff.library[0].trueForm === true && ff.library[0].level === 2);
 }
 check('数据 副本节点存在', !!getStageDef(0) && !!getStageDef(1) && !!getStageDef(3));
 void simulateWorld;

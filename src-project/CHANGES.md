@@ -251,3 +251,34 @@ Joey：用手机试玩时容易误触浏览器返回（边缘滑动 / 手势 / �
   - 检查提示、铺满、meta / manifest、overscroll、touch-action、全屏按钮、对局中 Back 不离开、桌面开局仍可用。
   - 截图 → `shots/mobile/`。
 - `npm test` 仍 53/53。桌面布局与原先一致（标题页多了一颗全屏按钮和一行主屏幕提示）。
+
+
+---
+
+# v0.5 藏经阁商店、背包与真传（2026-12-02）
+
+## 改动摘要
+- 开局连续两次三选一，再进编排页。
+- 「藏经阁」专指三选一商店：可花银两刷新，可花钱提升等级。等级提高后高品阶与「真传」出现率上升；升级会免费刷新当前报价。
+- 原先叫藏经阁的已拥有秘籍仓库改称「背包」，放在编排页下方；套路槽在上方。
+- 上阵只能拖动（指针事件，兼容触摸），去掉点击「上阵」。
+- 秘籍只有普通（无标签）与「真传」两种版次，真传功力额外 +50%。没有残卷 / 精本。
+- 开局发给 16 银两，方便偶尔刷新。实时战斗规则与 v0.4.1 手机全屏未改结构。
+
+## 商店对照（结构对齐，数值按本局经济缩放，未复制代码/名称/文本/素材）
+
+| 我方 | Dwarves |
+|---|---|
+| `shopLevel`（开局 1） | `MainManager.shopTier` |
+| `getRerollCost(wins)`：8+2×胜场 | `MainManager.GetCurrentRerollCosts`：14+2×(level−1)，再经 `CardDeck.GetRerollCost` |
+| `refreshShop` | `CardDeck.ReduceGoldAndReroll` / `RerollButton` |
+| `getShopUpgradeCost`：25 / 38 / 63 / 109，其后原公式 ÷32 | `ItemUpgradeButton.GetNextShopTierCost`：800 / 1200 / 2000 / 3500，其后 `((t+2)^1.8−5(t+1)+3)×1000` |
+| `upgradeShop`：扣费、等级 +1、免费刷新 | `ItemUpgradeButton.UpgradeShop` → `ReduceGoldAndReroll(0)` |
+| `getRarityChanceForShopLevel` / `rollRarityForShopLevel` | `ItemHelpers.GetRarityChanceForShopTier` / `GetRarityForShopTier` |
+| `getTrueFormChance`（独立掷骰，随等级上升） | （他们用更多稀有度档；我们用「真传」这一档强化） |
+
+## 测试与打包
+- `npm test`：70 项通过（含两次开局抽卡、刷新扣费且同种子确定、升级提高等级与概率、真传伤害）。
+- 平衡模拟 200 局：随手策略通关 12.5%，懂绝学的策略 64.5%（目标约 15% / 60%；两次开局选功后略调高敌人伤害、略降过关调息，战斗规则未改）。
+- `npm run build && cp dist/index.html wuxia-demo.html`，根目录保留 `manifest.webmanifest` 与 `icons/`。
+- 截图：`shots/v05/`。

@@ -2,7 +2,8 @@
 // naive = 开局 / 每次抽卡都拿第一张，放进第一个类型匹配的空槽，从不调整顺序
 // combo = 抽卡优先拿绝学配方与内功/轻功；每次进副本前用「木桩试打」（实时引擎跑 10 秒）挑伤害最高的排列（副本内锁定）
 import {
-  createInitialRun, startStage, runStageHeadless, pickDraftCard, afterDraft, rerollDraftCards, getRerollCost,
+  createInitialRun, startStage, runStageHeadless, pickDraftCard, afterDraft, getRerollCost,
+  getShopUpgradeCost, refreshShop, upgradeShop,
   MAX_LIBRARY_SIZE, previewSequenceCombos, quickEquipSlot, canPlace, draftPool, getStageDef, stageWaves
 } from '../src/engine';
 import { createWorld, simulateWorld, stepWorld, DT } from '../src/rt/world';
@@ -38,7 +39,7 @@ function arrange(run: RunState, rnd: () => number): Array<string | null> {
   let base: Array<string | null> = DATA.slots.map(() => null);
   for (const t of ['neigong', 'qinggong'] as const) {
     const idx = DATA.slots.findIndex((s) => s.type === t);
-    const best = run.library.filter((m) => MANUAL_MAP[m.id].slot === t).sort((a, b) => PASSIVE_PRIORITY.indexOf(a.id) - PASSIVE_PRIORITY.indexOf(b.id) || b.level - a.level)[0];
+    const best = run.library.filter((m) => MANUAL_MAP[m.id].slot === t).sort((a, b) => PASSIVE_PRIORITY.indexOf(a.id) - PASSIVE_PRIORITY.indexOf(b.id) || Number(!!b.trueForm) - Number(!!a.trueForm) || b.level - a.level)[0];
     if (best) base[idx] = best.uid;
   }
   const moves = run.library.filter((m) => MANUAL_MAP[m.id].slot === 'move').map((m) => m.uid);
@@ -78,18 +79,24 @@ function draft(run: RunState, policy: Policy): RunState {
   if (policy === 'naive') return pickDraftCard(run, run.draftCards[0].id);
   const owned = new Set(run.library.map((m) => m.id));
   const hasType = (t: string) => run.library.some((m) => MANUAL_MAP[m.id].slot === t);
-  const score = (id: string) => {
+  const score = (id: string, trueForm = false) => {
     const m = MANUAL_MAP[id];
-    if (m.slot !== 'move') return hasType(m.slot) ? 1 : 30 - PASSIVE_PRIORITY.indexOf(id);
-    const r = PRIORITY.indexOf(id);
-    return (owned.has(id) && id !== 'kaishan' && id !== 'tuna' ? 0 : 40) - r;
+    const tf = trueForm ? 8 : 0;
+    if (m.slot !== 'move') return (hasType(m.slot) ? 1 : 30 - PASSIVE_PRIORITY.indexOf(id)) + tf;
+    const rnk = PRIORITY.indexOf(id);
+    return (owned.has(id) && id !== 'kaishan' && id !== 'tuna' ? 0 : 40) - rnk + tf;
   };
   let r = run;
-  if (r.draftRewardKind !== 'start' && !r.draftCards.some((c) => score(c.id) > 30) && r.gold >= getRerollCost(r.wins, r.draftRerolls) && r.draftRerolls < 1) {
-    const rr = rerollDraftCards(r.draftCards, DATA.chapter.rewards[r.draftRewardKind].rarity_bonus, r.rngState, draftPool(r.draftRewardKind));
-    r = { ...r, gold: r.gold - getRerollCost(r.wins, r.draftRerolls), draftCards: rr.cards, rngState: rr.nextRngState, draftRerolls: r.draftRerolls + 1 };
+  // 有余钱时先升一级藏经阁（留出两次刷新的银两）
+  if (r.draftRewardKind !== 'start' && r.shopLevel < 3 && r.gold >= getShopUpgradeCost(r.shopLevel) + getRerollCost(r.wins) * 2) {
+    const up = upgradeShop(r);
+    if (up) r = up;
   }
-  const pick = [...r.draftCards].sort((a, b) => score(b.id) - score(a.id))[0];
+  if (r.draftRewardKind !== 'start' && !r.draftCards.some((c) => score(c.id, !!c.trueForm) > 30) && r.gold >= getRerollCost(r.wins) && r.draftRerolls < 1) {
+    const rr = refreshShop(r);
+    if (rr) r = rr;
+  }
+  const pick = [...r.draftCards].sort((a, b) => score(b.id, !!b.trueForm) - score(a.id, !!a.trueForm))[0];
   return pickDraftCard(r, pick.id);
 }
 

@@ -13,22 +13,25 @@ import {
   formatIntent,
   fuseManuals,
   getRerollCost,
+  getShopUpgradeCost,
+  getRarityChanceForShopLevel,
+  getTrueFormChance,
   getStageDef,
   getVisibleRumors,
   insertIntoSlots,
   moveSlot,
   pickDraftCard,
   previewSequenceCombos,
+  refreshShop,
+  upgradeShop,
   stageWaves,
   startStage,
   runStageHeadless,
   canPlace,
   quickEquipSlot,
-  draftPool,
-  type StageOutcome,
-  rerollDraftCards,
-  rollDraftCards
+  type StageOutcome
 } from './engine';
+import { usePointerDrag, type DragOrigin, type DropTarget } from './usePointerDrag';
 import { generateRandomSeedString } from './rng';
 import type { ManualInstance, RunState, StageDef } from './types';
 import { FullscreenButton, InkTransition, Stage } from './Stage';
@@ -69,10 +72,6 @@ export default function App() {
 
   // 编排页
   const [fusePickUid, setFusePickUid] = useState<string | null>(null);
-  const [dragPayload, setDragPayload] = useState<
-    { from: 'library'; uid: string } | { from: 'slot'; index: number; uid: string } | null
-  >(null);
-  const [dragOverSlot, setDragOverSlot] = useState<number | null>(null);
   const [restNotice, setRestNotice] = useState<string | null>(null);
 
 
@@ -210,14 +209,26 @@ export default function App() {
     nextSlots[idx] = null;
     setRun({ ...run, slots: nextSlots });
   }
-  function quickEquip(uid: string) {
-    if (!run || run.slots.includes(uid)) return;
-    setRun({ ...run, slots: quickEquipSlot(run.slots, run.library, uid) });
-  }
-  const canQuickEquip = (r: RunState, uid: string) => {
-    const inst = r.library.find((m) => m.uid === uid);
-    return !!inst && DATA.slots.some((_, i) => canPlace(inst.id, i) && r.slots[i] === null);
-  };
+  const handlePointerDrop = React.useCallback((origin: DragOrigin, target: DropTarget) => {
+    setRun((r) => {
+      if (!r) return r;
+      if (target.kind === 'bag') {
+        if (origin.from !== 'slot') return r;
+        const next = [...r.slots];
+        next[origin.index] = null;
+        return { ...r, slots: next };
+      }
+      if (origin.from === 'bag') {
+        return { ...r, slots: insertIntoSlots(r.slots, r.library, origin.uid, target.index) };
+      }
+      if (origin.index === target.index) return r;
+      return { ...r, slots: moveSlot(r.slots, origin.index, target.index) };
+    });
+  }, []);
+  const { drag, bindDrag } = usePointerDrag(handlePointerDrop);
+  const dragOverSlot = drag?.over?.kind === 'slot' ? drag.over.index : null;
+  const dragOverBag = drag?.over?.kind === 'bag';
+  const dragId = run && drag ? run.library.find((m) => m.uid === drag.origin.uid)?.id : undefined;
   function handleFuseClick(uid: string) {
     if (!run) return;
     if (!fusePickUid) return setFusePickUid(uid);
@@ -251,19 +262,13 @@ export default function App() {
   }
   function handleRerollDraft() {
     if (!run) return;
-    const cost = getRerollCost(run.wins, run.draftRerolls);
-    if (run.gold < cost) return;
-    const reward = DATA.chapter.rewards[run.draftRewardKind];
-    const { cards, nextRngState } = rerollDraftCards(run.draftCards, reward.rarity_bonus, run.rngState, draftPool(run.draftRewardKind));
-    const nextRerolls = run.draftRerolls + 1;
-    setRun({
-      ...run,
-      gold: run.gold - cost,
-      rngState: nextRngState,
-      draftCards: cards,
-      draftRerolls: nextRerolls,
-      enemyAlert: run.enemyAlert || nextRerolls >= 2
-    });
+    const next = refreshShop(run);
+    if (next) setRun(next);
+  }
+  function handleUpgradeShop() {
+    if (!run) return;
+    const next = upgradeShop(run);
+    if (next) setRun(next);
   }
   function handleToggleLockDraftCard(cardId: string) {
     if (!run) return;
@@ -336,143 +341,44 @@ export default function App() {
           {!isRest && run.enemyAlert && (
             <div className="alert-strip">⚠️ 敌军警觉生效中：本场敌人所有攻击意图伤害 +2！</div>
           )}
-          <div className="prep-grid">
-            {/* 左：藏经阁 */}
-            <div className="panel col-lib">
-              <div className="panel-head">
-                <h3>藏经阁 <small>{run.library.length}/{MAX_LIBRARY_SIZE}</small></h3>
-                {fusePickUid ? (
-                  <span className="hint jade">已选融合源，点另一本同名秘籍</span>
-                ) : (
-                  <span className="hint">拖到同类型的槽（招式 / 内功 / 轻功），或点「上阵」</span>
-                )}
-              </div>
-              <div className="manual-grid">
-                {run.library.map((inst) => {
-                  const def = MANUAL_MAP[inst.id];
-                  const equippedIdx = run.slots.indexOf(inst.uid);
-                  const isEquipped = equippedIdx !== -1;
-                  const canFuse =
-                    (idCounts[inst.id] ?? 0) >= 2 &&
-                    inst.level < 3 &&
-                    run.library.some(
-                      (o) => o.uid !== inst.uid && o.id === inst.id && Math.max(o.level, inst.level) < 3
-                    );
-                  const isFuseSelected = fusePickUid === inst.uid;
-                  return (
-                    <div
-                      key={inst.uid}
-                      draggable
-                      onDragStart={(e) => {
-                        e.dataTransfer.setData('text/plain', inst.uid); // Firefox 需要 setData
-                        setDragPayload({ from: 'library', uid: inst.uid });
-                      }}
-                      onDragEnd={() => {
-                        setDragPayload(null);
-                        setDragOverSlot(null);
-                      }}
-                      className={`manual-card rarity-${def.rarity} ${isEquipped ? 'equipped' : ''} ${isFuseSelected ? 'selected-fuse' : ''}`}
-                    >
-                      <div className="manual-head">
-                        <span className="mname">{STYLE_EMOJI[def.style]} {def.name}</span>
-                        {def.slot === 'move' && <span className="badge cost">费{def.cost}</span>}
-                      </div>
-                      <div className="badges">
-                        <span className={`badge slot-${def.slot}`}>{DATA.labels.slot[def.slot]}</span>
-                        {def.slot === 'move' && <span className={`badge phase-${def.phase}`}>{DATA.labels.phase[def.phase]}</span>}
-                        <span className="badge">{DATA.labels.rarity[String(def.rarity)]}</span>
-                        <span className="badge lv">Lv.{inst.level}</span>
-                        {def.heavy && <span className="badge heavy">重击</span>}
-                        {isEquipped && <span className="badge on">{DATA.slots[equippedIdx].type === 'move' ? `槽${equippedIdx + 1}` : '已装'}</span>}
-                      </div>
-                      <div className="mdesc">{def.desc}</div>
-                      <div className="mbtns">
-                        {!isEquipped ? (
-                          <button disabled={!canQuickEquip(run, inst.uid)} onClick={() => quickEquip(inst.uid)}>上阵</button>
-                        ) : (
-                          <button onClick={() => unequipSlot(equippedIdx)}>卸下</button>
-                        )}
-                        {canFuse && (
-                          <button className="jade" onClick={() => handleFuseClick(inst.uid)}>
-                            {isFuseSelected ? '取消融合' : '融合'}
-                          </button>
-                        )}
-                        <button className="danger" onClick={() => handleForget(inst.uid)}>遗忘+{FORGET_REFUND}</button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* 中：套路槽（6 招式 + 内功 + 轻功，只能放同类型秘籍） */}
-            <div className="panel col-slots">
+          <div className="prep-body">
+            <div className="panel prep-routine">
               <div className="panel-head">
                 <h3>武学套路 <small>招式 1 → 6 依次循环出招 · 内功 / 轻功为被动</small></h3>
-                <span className="hint">拖拽排序 / 换装</span>
+                <span className="hint">拖动上阵：从背包拖到槽，或从槽拖回背包；槽与槽之间可排序</span>
               </div>
-              <div className="slots-list typed" onDragOver={(e) => e.preventDefault()}>
+              <div className="slots-list typed">
                 {run.slots.map((uid, idx) => {
                   const inst = uid ? libMap.get(uid) : null;
                   const def = inst ? MANUAL_MAP[inst.id] : null;
                   const layout = DATA.slots[idx];
                   const type = layout.type;
-                  const dragId = dragPayload ? libMap.get(dragPayload.uid)?.id : undefined;
                   const valid = dragId ? canPlace(dragId, idx) : true;
-                  const segStart = idx === 0 || DATA.slots[idx - 1].type !== type;
                   return (
-                    <React.Fragment key={idx}>
-                      {segStart && type !== 'move' && <div className={`slot-seg-head seg-${type}`}>{DATA.labels.slot[type]}{type === 'neigong' ? ' · 被动属性' : ' · 身法 / 闪避'}</div>}
-                      <div
-                        draggable={!!inst}
-                        data-slot={idx}
-                        data-type={type}
-                        onDragStart={(e) => {
-                          if (inst) e.dataTransfer.setData('text/plain', inst.uid);
-                          if (inst) setDragPayload({ from: 'slot', index: idx, uid: inst.uid });
-                        }}
-                        onDragEnd={() => {
-                          setDragPayload(null);
-                          setDragOverSlot(null);
-                        }}
-                        onDragOver={(e) => {
-                          e.preventDefault();
-                          setDragOverSlot(idx);
-                        }}
-                        onDragLeave={() => setDragOverSlot(null)}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          setDragOverSlot(null);
-                          if (!dragPayload) return;
-                          if (dragPayload.from === 'library') equipManualToSlot(dragPayload.uid, idx);
-                          else moveSlotTo(dragPayload.index, idx);
-                          setDragPayload(null);
-                        }}
-                        className={`slot-row slot-${type} ${inst ? 'filled' : ''} ${dragOverSlot === idx ? (valid ? 'drag-over' : 'drag-bad') : ''} ${dragPayload && !valid ? 'dim' : ''} ${!layout.unlocked ? 'locked' : ''} ${def ? `phase-${def.phase}` : ''}`}
-                      >
-                        <div className="slot-idx">{type === 'move' ? idx + 1 : DATA.labels.slot[type].slice(0, 1)}</div>
-                        {inst && def ? (
-                          <>
-                            <div className="slot-main">
-                              <div className="slot-name">
-                                {STYLE_EMOJI[def.style]} {def.name}
-                                {type === 'move' && <span className={`badge phase-${def.phase}`}>{DATA.labels.phase[def.phase]}</span>}
-                                {type === 'move' && <span className="badge cost">费{def.cost}</span>}
-                                <span className="badge lv">Lv.{inst.level}</span>
-                              </div>
-                              <div className="slot-desc">{def.desc}</div>
-                            </div>
-                            <div className="slot-btns">
-                              {type === 'move' && <button disabled={idx === 0} onClick={() => moveSlotTo(idx, idx - 1)}>▲</button>}
-                              {type === 'move' && <button disabled={DATA.slots[idx + 1]?.type !== 'move'} onClick={() => moveSlotTo(idx, idx + 1)}>▼</button>}
-                              <button onClick={() => unequipSlot(idx)}>✕</button>
-                            </div>
-                          </>
-                        ) : (
-                          <span className="slot-empty">{!layout.unlocked ? '未解锁' : type === 'move' ? '空招式槽（拖入招式秘籍）' : `空${DATA.labels.slot[type]}槽（只能放${DATA.labels.slot[type]}）`}</span>
-                        )}
-                      </div>
-                    </React.Fragment>
+                    <div
+                      key={idx}
+                      data-drop-slot={idx}
+                      data-slot={idx}
+                      data-type={type}
+                      {...(inst ? bindDrag({ from: 'slot', index: idx, uid: inst.uid }) : {})}
+                      className={`slot-row slot-${type} ${inst ? 'filled' : ''} ${dragOverSlot === idx ? (valid ? 'drag-over' : 'drag-bad') : ''} ${drag && !valid ? 'dim' : ''} ${!layout.unlocked ? 'locked' : ''} ${def ? `phase-${def.phase}` : ''}`}
+                    >
+                      <div className="slot-idx">{type === 'move' ? idx + 1 : DATA.labels.slot[type].slice(0, 1)}</div>
+                      {inst && def ? (
+                        <div className="slot-main">
+                          <div className="slot-name">
+                            {STYLE_EMOJI[def.style]} {def.name}
+                            {inst.trueForm && <span className="badge zhenchuan">真传</span>}
+                            {type === 'move' && <span className={`badge phase-${def.phase}`}>{DATA.labels.phase[def.phase]}</span>}
+                            {type === 'move' && <span className="badge cost">费{def.cost}</span>}
+                            <span className="badge lv">Lv.{inst.level}</span>
+                          </div>
+                          <div className="slot-desc">{def.desc}</div>
+                        </div>
+                      ) : (
+                        <span className="slot-empty">{!layout.unlocked ? '未解锁' : type === 'move' ? '空招式槽' : `空${DATA.labels.slot[type]}槽`}</span>
+                      )}
+                    </div>
                   );
                 })}
               </div>
@@ -498,8 +404,7 @@ export default function App() {
               </div>
             </div>
 
-            {/* 右：对手情报 / 离店 */}
-            <div className="col-right">
+            <div className="col-right prep-intel">
               {stageDef ? (
                 <StageIntel stage={stageDef} alertBonus={alertBonus} onEnter={handleEnterStage} canEnter={run.slots.some((u, i) => u && DATA.slots[i].type === 'move')} />
               ) : (
@@ -521,7 +426,77 @@ export default function App() {
                 )}
               </div>
             </div>
+
+            <div
+              className={`panel prep-bag ${dragOverBag && drag?.origin.from === 'slot' ? 'drag-over' : ''}`}
+              data-drop-bag=""
+            >
+              <div className="panel-head">
+                <h3>背包 <small>{run.library.length}/{MAX_LIBRARY_SIZE}</small></h3>
+                {fusePickUid ? (
+                  <span className="hint jade">已选融合源，点另一本同名秘籍</span>
+                ) : (
+                  <span className="hint">拖到同类型的套路槽上阵，或把槽里的秘籍拖回背包卸下</span>
+                )}
+              </div>
+              <div className="manual-grid">
+                {run.library.length === 0 && (
+                  <div className="bag-empty">藏经阁中选得的秘籍会收入此处，拖到上方套路槽上阵。</div>
+                )}
+                {run.library.map((inst) => {
+                  const def = MANUAL_MAP[inst.id];
+                  const equippedIdx = run.slots.indexOf(inst.uid);
+                  const isEquipped = equippedIdx !== -1;
+                  const canFuse =
+                    (idCounts[inst.id] ?? 0) >= 2 &&
+                    inst.level < 3 &&
+                    run.library.some(
+                      (o) => o.uid !== inst.uid && o.id === inst.id && Math.max(o.level, inst.level) < 3
+                    );
+                  const isFuseSelected = fusePickUid === inst.uid;
+                  return (
+                    <div
+                      key={inst.uid}
+                      {...bindDrag({ from: 'bag', uid: inst.uid })}
+                      className={`manual-card rarity-${def.rarity} ${isEquipped ? 'equipped' : ''} ${isFuseSelected ? 'selected-fuse' : ''} ${drag?.origin.uid === inst.uid ? 'dragging' : ''}`}
+                    >
+                      <div className="manual-head">
+                        <span className="mname">{STYLE_EMOJI[def.style]} {def.name}</span>
+                        {def.slot === 'move' && <span className="badge cost">费{def.cost}</span>}
+                      </div>
+                      <div className="badges">
+                        <span className={`badge slot-${def.slot}`}>{DATA.labels.slot[def.slot]}</span>
+                        {def.slot === 'move' && <span className={`badge phase-${def.phase}`}>{DATA.labels.phase[def.phase]}</span>}
+                        <span className="badge">{DATA.labels.rarity[String(def.rarity)]}</span>
+                        {inst.trueForm && <span className="badge zhenchuan">真传</span>}
+                        <span className="badge lv">Lv.{inst.level}</span>
+                        {def.heavy && <span className="badge heavy">重击</span>}
+                        {isEquipped && <span className="badge on">{DATA.slots[equippedIdx].type === 'move' ? `槽${equippedIdx + 1}` : '已装'}</span>}
+                      </div>
+                      <div className="mdesc">{def.desc}</div>
+                      <div className="mbtns">
+                        {canFuse && (
+                          <button className="jade" onClick={() => handleFuseClick(inst.uid)}>
+                            {isFuseSelected ? '取消融合' : '融合'}
+                          </button>
+                        )}
+                        <button className="danger" onClick={() => handleForget(inst.uid)}>遗忘+{FORGET_REFUND}</button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           </div>
+          {drag && (() => {
+            const inst = libMap.get(drag.origin.uid);
+            const def = inst ? MANUAL_MAP[inst.id] : null;
+            return (
+              <div className="drag-ghost" style={{ left: drag.x, top: drag.y }}>
+                {def ? `${STYLE_EMOJI[def.style]} ${def.name}${inst?.trueForm ? ' · 真传' : ''}` : '秘籍'}
+              </div>
+            );
+          })()}
         </div>
       );
     } else if (run.screen === 'stage' && run.stage) {
@@ -534,39 +509,52 @@ export default function App() {
         />
       );
     } else if (run.screen === 'draft') {
-      const rerollCost = getRerollCost(run.wins, run.draftRerolls);
+      const rerollCost = getRerollCost(run.wins);
+      const upgradeCost = getShopUpgradeCost(run.shopLevel);
+      const canUpgrade = run.shopLevel < DATA.shop.maxLevel && run.gold >= upgradeCost;
       const isLibraryFull = run.library.length >= MAX_LIBRARY_SIZE;
       const idCounts: Record<string, number> = {};
       for (const m of run.library) idCounts[m.id] = (idCounts[m.id] ?? 0) + 1;
       const reward = DATA.chapter.rewards[run.draftRewardKind];
+      const oddsLevel = run.shopLevel + (reward.rarity_bonus ?? 0);
+      const rarityOdds = getRarityChanceForShopLevel(oddsLevel);
+      const trueOdds = Math.round(getTrueFormChance(oddsLevel) * 100);
+      const startRound = run.draftRewardKind === 'start' ? (run.draftQueue[0] === 'start' ? 1 : 2) : 0;
       content = (
         <div className="screen draft-screen">
           {hud}
           <div className="draft-head">
-            <div className="draft-title">{run.draftRewardKind === 'start' ? '初入江湖 · 择一门入门武学' : run.draftRewardKind === 'boss' ? '关底研习' : '精英战利品'} · 三选一</div>
+            <div className="draft-title">藏经阁 · 三选一</div>
             <div className="draft-reward">
               {run.draftRewardKind === 'start'
-                ? '选一本收入藏经阁，随后在编排页拖进招式槽，按「开战」出发'
-                : <>{run.draftRewardKind === 'boss' ? `副本告破 · 获得 🪙${reward.gold} 银两 · ` : '副本中击败精英所得 · '}稀有度提升{run.draftQueue.length > 0 ? ` · 之后还有 ${run.draftQueue.length} 次研习` : ''}</>}
+                ? `初入江湖 · 第 ${startRound} / 2 次选功 · 选一本收入背包，随后在编排页拖进套路槽`
+                : <>{run.draftRewardKind === 'boss' ? '关底研习 · ' : '精英战利品 · '}选一本收入背包{run.draftQueue.length > 0 ? ` · 之后还有 ${run.draftQueue.length} 次` : ''}</>}
+            </div>
+            <div className="shop-odds">
+              等级 {run.shopLevel}
+              {reward.rarity_bonus ? `（本轮有效 ${oddsLevel}）` : ''}
+              {' · '}良品 {rarityOdds.liang - rarityOdds.shang}%
+              {' · '}上品 {rarityOdds.shang}%
+              {' · '}真传 {trueOdds}%
             </div>
           </div>
-          {(run.draftRerolls >= 2 || isLibraryFull) && (
-            <div className="alert-strip">
-              {run.draftRerolls >= 2 && '⚠️ 已重抽 ≥ 2 次，触发「敌军警觉」（下一场敌人攻击 +2）。 '}
-              {isLibraryFull && `藏经阁已满（${run.library.length}/${MAX_LIBRARY_SIZE}），请先遗忘或融合，或直接跳过。`}
-            </div>
+          {isLibraryFull && (
+            <div className="alert-strip">背包已满（{run.library.length}/{MAX_LIBRARY_SIZE}），请先遗忘或融合，或直接跳过。</div>
           )}
           <div className="draft-row">
             {run.draftCards.map((card, i) => {
               const def = MANUAL_MAP[card.id];
               return (
                 <div
-                  key={`${card.id}-${run.draftRerolls}`}
-                  className={`draft-card rarity-${def.rarity} ${card.locked ? 'locked-card' : ''}`}
+                  key={`${card.id}-${!!card.trueForm}-${run.draftRerolls}-${i}`}
+                  className={`draft-card rarity-${def.rarity} ${card.locked ? 'locked-card' : ''} ${card.trueForm ? 'true-form' : ''}`}
                   style={{ animationDelay: `${120 + i * 110}ms` }}
                 >
                   <div className="dc-style">{STYLE_EMOJI[def.style]}</div>
-                  <div className="dc-name">{def.name}</div>
+                  <div className="dc-name">
+                    {def.name}
+                    {card.trueForm && <span className="badge zhenchuan">真传</span>}
+                  </div>
                   <div className="badges center">
                     <span className={`badge slot-${def.slot}`}>{DATA.labels.slot[def.slot]}</span>
                     {def.slot === 'move' && <span className={`badge phase-${def.phase}`}>{DATA.labels.phase[def.phase]}</span>}
@@ -575,25 +563,30 @@ export default function App() {
                     {def.heavy && <span className="badge heavy">重击</span>}
                     {card.locked && <span className="badge lv">已锁定</span>}
                   </div>
-                  <p className="dc-desc">{def.desc}</p>
+                  <p className="dc-desc">{def.desc}{card.trueForm ? ' 真传功力额外 +50%。' : ''}</p>
                   <div className="dc-btns">
-                    <button className="primary" disabled={isLibraryFull} onClick={() => handlePickDraftCard(card.id)}>收入藏经阁</button>
-                    {run.draftRewardKind !== 'start' && <button disabled={!card.locked && run.gold < LOCK_COST} onClick={() => handleToggleLockDraftCard(card.id)}>
+                    <button className="primary" disabled={isLibraryFull} onClick={() => handlePickDraftCard(card.id)}>收入背包</button>
+                    <button disabled={!card.locked && run.gold < LOCK_COST} onClick={() => handleToggleLockDraftCard(card.id)}>
                       {card.locked ? '取消锁定（免费）' : `锁定（${LOCK_COST} 银两）`}
-                    </button>}
+                    </button>
                   </div>
                 </div>
               );
             })}
           </div>
-          {run.draftRewardKind !== 'start' && <div className="draft-actions">
+          <div className="draft-actions shop-actions">
             <button disabled={run.gold < rerollCost} onClick={handleRerollDraft}>
-              🔄 重抽未锁定（{rerollCost} 银两 · 已重抽 {run.draftRerolls} 次）
+              刷新藏经阁（{rerollCost} 银两）
             </button>
-            <button onClick={handleSkipDraft}>跳过选卡（+{SKIP_BONUS} 银两）</button>
-          </div>}
+            <button disabled={!canUpgrade} onClick={handleUpgradeShop}>
+              {run.shopLevel >= DATA.shop.maxLevel ? '藏经阁已满级' : `提升藏经阁（${upgradeCost} 银两 · 下一等级 ${run.shopLevel + 1}）`}
+            </button>
+            {run.draftRewardKind !== 'start' && (
+              <button onClick={handleSkipDraft}>跳过选卡（+{SKIP_BONUS} 银两）</button>
+            )}
+          </div>
           <div className="lib-strip">
-            <span className="lib-strip-title">藏经阁 {run.library.length}/{MAX_LIBRARY_SIZE}{fusePickUid ? ' · 已选融合源' : ''}</span>
+            <span className="lib-strip-title">背包 {run.library.length}/{MAX_LIBRARY_SIZE}{fusePickUid ? ' · 已选融合源' : ''}</span>
             {run.library.map((inst) => {
               const def = MANUAL_MAP[inst.id];
               const canFuse =
@@ -602,7 +595,7 @@ export default function App() {
                 run.library.some((o) => o.uid !== inst.uid && o.id === inst.id && Math.max(o.level, inst.level) < 3);
               return (
                 <div key={inst.uid} className={`lib-chip rarity-${def.rarity} ${fusePickUid === inst.uid ? 'selected-fuse' : ''}`} title={def.desc}>
-                  <span>{STYLE_EMOJI[def.style]} {def.name} <small>Lv{inst.level}</small></span>
+                  <span>{STYLE_EMOJI[def.style]} {def.name}{inst.trueForm ? ' · 真传' : ''} <small>Lv{inst.level}</small></span>
                   {canFuse && <button className="jade" onClick={() => handleFuseClick(inst.uid)}>{fusePickUid === inst.uid ? '取消' : '融'}</button>}
                   <button className="danger" onClick={() => handleForget(inst.uid)}>忘</button>
                 </div>
@@ -659,6 +652,7 @@ function TopHud({ run, onRestart }: { run: RunState; onRestart: () => void }) {
         <span className="hud-pill hp">❤️ {run.hp}/{run.maxHp}</span>
         <span className="hud-pill">💧 内力上限 {run.maxQi}</span>
         <span className="hud-pill gold">🪙 {run.gold}</span>
+        <span className="hud-pill shop">藏经阁 Lv.{run.shopLevel}</span>
         <span className="hud-pill">📜 槽 {run.slotsCount}</span>
         <span className="hud-pill combo">✨ 绝学 {run.discoveredCombos.length}/{DATA.combos.length}</span>
       </div>
